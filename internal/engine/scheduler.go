@@ -42,48 +42,68 @@ func (s *Scheduler) RunDue(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	seen := map[string]bool{}
-	ran := 0
+	// Group by account: a single refresh serves every due window of that
+	// account. Fetching once per due row would multiply provider traffic by
+	// the number of windows whenever several come due together.
+	type group struct {
+		providerID string
+		accountID  string
+		scheds     []store.Schedule
+	}
+	groups := make(map[string]*group, len(due))
+	order := make([]string, 0, len(due))
 	for _, sched := range due {
-		acctKey := model.AccountKey(sched.ProviderID, sched.AccountID)
-		if seen[acctKey] {
-			// One refresh per account per pass; remaining schedules for that
-			// account are re-checked after the refresh reschedules them.
-			continue
+		key := model.AccountKey(sched.ProviderID, sched.AccountID)
+		g := groups[key]
+		if g == nil {
+			g = &group{providerID: sched.ProviderID, accountID: sched.AccountID}
+			groups[key] = g
+			order = append(order, key)
 		}
-		seen[acctKey] = true
-		acct, ok := s.account(sched.ProviderID, sched.AccountID)
+		g.scheds = append(g.scheds, sched)
+	}
+	ran := 0
+	for _, key := range order {
+		g := groups[key]
+		acct, ok := s.account(g.providerID, g.accountID)
 		if !ok {
-			_ = s.e.db.CloseSchedule(ctx, sched.ID, "abandoned")
+			for _, sched := range g.scheds {
+				_ = s.e.db.CloseSchedule(ctx, sched.ID, "abandoned")
+			}
 			continue
 		}
 		// Capture pre-refresh state: the refresh overwrites it, and reset
 		// evidence must compare against what we knew before this check.
-		before, err := s.e.db.QuotaStatesFor(ctx, sched.ProviderID, sched.AccountID)
+		before, err := s.e.db.QuotaStatesFor(ctx, g.providerID, g.accountID)
 		if err != nil {
-			s.retry(ctx, sched, err)
-			continue
-		}
-		prevState := findState(before, sched.QuotaID)
-		res := s.e.RefreshAccount(ctx, acct)
-		ran++
-		if res.Err != nil {
-			s.retry(ctx, sched, res.Err)
-			continue
-		}
-		confirmed, err := s.verify(ctx, sched, res.Snapshot, prevState)
-		if err != nil {
-			s.e.log.Error("reset verification failed", "provider", sched.ProviderID, "account", sched.AccountID, "quota", sched.QuotaID, "err", err)
-			s.retry(ctx, sched, err)
-			continue
-		}
-		if confirmed {
-			if err := s.e.db.CloseSchedule(ctx, sched.ID, "confirmed"); err != nil {
-				s.e.log.Error("close schedule failed", "err", err)
+			for _, sched := range g.scheds {
+				s.retry(ctx, sched, err)
 			}
 			continue
 		}
-		s.retry(ctx, sched, errors.New("reset not yet observable"))
+		res := s.e.RefreshAccount(ctx, acct)
+		ran++
+		if res.Err != nil {
+			for _, sched := range g.scheds {
+				s.retry(ctx, sched, res.Err)
+			}
+			continue
+		}
+		for _, sched := range g.scheds {
+			confirmed, err := s.verify(ctx, sched, res.Snapshot, findState(before, sched.QuotaID))
+			if err != nil {
+				s.e.log.Error("reset verification failed", "provider", sched.ProviderID, "account", sched.AccountID, "quota", sched.QuotaID, "err", err)
+				s.retry(ctx, sched, err)
+				continue
+			}
+			if !confirmed {
+				s.retry(ctx, sched, errors.New("reset not yet observable"))
+				continue
+			}
+			if err := s.e.db.CloseSchedule(ctx, sched.ID, "confirmed"); err != nil {
+				s.e.log.Error("close schedule failed", "err", err)
+			}
+		}
 	}
 	return ran, nil
 }
@@ -92,12 +112,13 @@ func (s *Scheduler) RunDue(ctx context.Context) (int, error) {
 // freshly fetched snapshot.
 //
 // Confirmation requires positive evidence:
-//   - the quota's reset instant advanced beyond the expected one, and the
-//     window is back to a usable state (not status error/unavailable), OR
+//   - the reset instant advanced past the one this check superseded, that
+//     earlier window has ended (or the advance spans a whole window), and the
+//     quota is back to a usable state, OR
 //   - remaining quota recovered sharply compared to the last observation.
 //
-// A missing timestamp, an unchanged window, or a failed/partial response is
-// explicitly NOT confirmation.
+// A missing timestamp, an unchanged window, a partial response, or a boundary
+// that merely slid forward with the clock is explicitly NOT confirmation.
 func (s *Scheduler) verify(ctx context.Context, sched store.Schedule, snap *model.Snapshot, prevState *store.QuotaState) (bool, error) {
 	if snap == nil {
 		return false, errors.New("no snapshot")
@@ -117,7 +138,20 @@ func (s *Scheduler) verify(ctx context.Context, sched store.Schedule, snap *mode
 	}
 	reason := ""
 	resetAt := time.Unix(sched.ExpectedResetAt, 0).UTC()
-	if q.ResetsAt != nil && q.ResetsAt.Unix() > sched.ExpectedResetAt {
+	// The instant a reported one would supersede: the last observed reset
+	// instant, falling back to the expected one.
+	supersededAt := sched.ExpectedResetAt
+	window := int64(0)
+	if prevState != nil {
+		window = prevState.WindowSeconds
+		if prevState.ResetsAt != nil {
+			supersededAt = prevState.ResetsAt.Unix()
+		}
+	}
+	if window <= 0 {
+		window = q.WindowSeconds
+	}
+	if q.ResetsAt != nil && resetInstantAdvanced(supersededAt, q.ResetsAt.Unix(), window, s.e.Now().Unix()) {
 		reason = "reset instant advanced"
 		resetAt = *q.ResetsAt
 	} else if prevState != nil && prevState.RemainingPercent != nil && q.RemainingPercent != nil &&
@@ -127,8 +161,13 @@ func (s *Scheduler) verify(ctx context.Context, sched store.Schedule, snap *mode
 	if reason == "" {
 		return false, nil
 	}
+	// Recovery-based confirmation can arrive without any reset instant.
+	var newResetAt *int64
+	if q.ResetsAt != nil {
+		newResetAt = new(q.ResetsAt.Unix())
+	}
 	ev := resetEvidence{
-		NewResetAt: new(q.ResetsAt.Unix()),
+		NewResetAt: newResetAt,
 		NewUsed:    q.RemainingPercent,
 		Reason:     reason,
 	}

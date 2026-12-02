@@ -88,9 +88,17 @@ For each quota with a reset instant:
 
 A reset is confirmed only on positive evidence:
 
-- the reset instant advanced past the expected one **and** the quota is
-  `available`, or
+- the reset instant advanced past the expected one **and** that superseded
+  window has reached its end (or advanced by at least one whole window) **and**
+  the quota is `available`, or
 - remaining percentage recovered by 40 points or more versus the pre-fetch state.
+
+Rolling windows recompute their reset instant from the clock on every request
+rather than reporting a fixed boundary. OpenCode Go's 5-hour window slides its
+instant forward by roughly one poll interval, so an advance alone is not proof
+of a new window: without the two conditions above, every poll would announce a
+reset. A window length of zero means the two cases cannot be told apart, and the
+advance is not counted.
 
 Explicitly not confirmation: a failed fetch, a missing timestamp, an unchanged
 window, or a partial response. Those are retried with exponential backoff plus
@@ -101,8 +109,11 @@ Ordering matters here: the verifier compares against state captured *before* the
 refresh, because the refresh overwrites it. Reading it afterwards would make the
 recovery branch unreachable.
 
-Superseded checks are closed when a newer reset is observed, so a window is never
-verified twice.
+Superseded checks are closed when a newer reset instant is observed — including
+on every regular fetch, not only on confirmation — so a sliding window leaves
+one pending check rather than one per poll. A scheduler pass groups due checks
+by account and refreshes each account once, verifying every due window against
+that single fetch.
 
 ## Startup and downtime
 

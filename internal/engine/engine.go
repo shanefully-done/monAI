@@ -240,13 +240,49 @@ func (e *Engine) processSnapshot(ctx context.Context, acct config.AccountConfig,
 	for _, q := range snap.Quotas {
 		p, had := prev[q.ID]
 		e.evaluateAlerts(ctx, acct, snap, &q, had, p)
-		if q.ResetsAt != nil {
-			e.scheduleReset(ctx, acct, &q, *q.ResetsAt, now)
-			e.confirmIfResetObserved(ctx, acct, snap, &q, had, p, now)
+		if q.ResetsAt == nil {
+			continue
+		}
+		e.scheduleReset(ctx, acct, &q, *q.ResetsAt, now)
+		e.confirmIfResetObserved(ctx, acct, snap, &q, had, p, now)
+		// Close checks armed for instants the provider has already superseded.
+		// Sliding windows (OpenCode Go recomputes its 5-hour instant on every
+		// request) otherwise leave one pending row per poll, and each of
+		// those would later be verified against an instant that only moved
+		// with the clock.
+		if err := e.db.CloseSupersededSchedules(ctx, acct.ProviderID, acct.ID, q.ID, q.ResetsAt.Unix()); err != nil {
+			e.log.Error("close superseded schedules failed", "provider", acct.ProviderID, "account", acct.ID, "quota", q.ID, "err", err)
 		}
 	}
 	// Drop stale schedules whose quota windows disappeared (provider changed).
 	// Their state is closed by the scheduler when attempts are exhausted.
+}
+
+// resetWindow prefers the window length the provider just reported and falls
+// back to the one stored with the previous state.
+func resetWindow(q *model.Quota, prev store.QuotaState) int64 {
+	if q != nil && q.WindowSeconds > 0 {
+		return q.WindowSeconds
+	}
+	return prev.WindowSeconds
+}
+
+// resetInstantAdvanced reports whether a later reset instant is evidence of a
+// new window rather than a rolling window recomputing its boundary.
+//
+// A boundary that has already been reached is unambiguous. Before that, only a
+// jump of at least one full window counts: a genuine rotation moves the instant
+// by a whole window, while a sliding window moves it by about one poll
+// interval. Without a window length the two cannot be separated, so the claim
+// is refused instead of announced.
+func resetInstantAdvanced(prev, next, windowSeconds, now int64) bool {
+	if prev <= 0 || next <= prev {
+		return false
+	}
+	if prev <= now {
+		return true
+	}
+	return windowSeconds > 0 && next-prev >= windowSeconds
 }
 
 // ResetState identifies the evidence used to confirm a reset.
@@ -271,12 +307,12 @@ func (e *Engine) confirmIfResetObserved(ctx context.Context, acct config.Account
 	}
 	prevRemaining := p.RemainingPercent
 	reason := ""
-	// A strictly later reset instant is unambiguous evidence of a new window.
-	if prevReset == 0 {
-		// First time we learn the reset instant: seed, do not announce.
-		return
-	}
-	if newReset > prevReset {
+	// An advanced instant only proves a new window once the window it
+	// supersedes has ended, or when the advance spans a whole window. Rolling
+	// windows recompute their instant from the clock on every request —
+	// OpenCode Go slides its 5-hour boundary forward by about one poll
+	// interval — so comparing instants alone announces a reset on every poll.
+	if q.Status == model.StatusAvailable && resetInstantAdvanced(prevReset, newReset, resetWindow(q, p), now.Unix()) {
 		reason = "reset instant advanced"
 	} else if prevRemaining != nil && q.RemainingPercent != nil && *q.RemainingPercent-*prevRemaining >= 40 {
 		reason = "remaining quota recovered sharply"
