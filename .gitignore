@@ -1,0 +1,28 @@
+# runtime data
+/data/
+*.db
+*.db-wal
+*.db-shm
+/credentials.json
+
+# secrets / local config
+.env
+.env.local
+
+# build artifacts
+/bin/
+/monai
+/dist/
+*.test
+coverage.out
+
+# editor / OS
+.DS_Store
+.idea/
+.vscode/
+
+# deployment state (bind mounts used on baselab)
+/credentials/
+
+# pre-existing scripts kept locally (may contain live credentials)
+/legacy/

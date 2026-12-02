@@ -1,0 +1,59 @@
+services:
+  monAI:
+    # The Dockerfile compiles the binary in its golang build stage, so no host
+    # toolchain or buildx is required.
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # Image names must be lowercase; the container and project keep the monAI
+    # spelling.
+    image: monai:latest
+    container_name: monAI
+    # Runs unprivileged. The image defaults to UID/GID 10001; set MONAI_UID and
+    # MONAI_GID in .env when the host bind mounts are owned by another user.
+    # Both data directories must be writable by whichever IDs are used.
+    user: "${MONAI_UID:-10001}:${MONAI_GID:-10001}"
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_PATH: /data/monai.db
+      API_HOST: 0.0.0.0
+      API_PORT: "8080"
+      CREDENTIALS_FILE: /app/credentials/credentials.json
+    volumes:
+      # All persistent state lives beside this file.
+      - ./data:/data
+      - ./credentials:/app/credentials
+    # No port is published to the host by default: a reverse proxy on the same
+    # network reaches the container by name. Uncomment to expose it locally.
+    expose:
+      - "8080"
+    # ports:
+    #   - "127.0.0.1:8080:8080"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=1777
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  # An existing Docker network shared with the reverse proxy. Create it once:
+  #   docker network create proxy
+  # Override the name with MONAI_NETWORK in .env if yours differs.
+  default:
+    external: true
+    name: ${MONAI_NETWORK:-proxy}
