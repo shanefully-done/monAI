@@ -119,10 +119,14 @@ type AlertsConfig struct {
 	Reset             bool
 	LowQuota          bool
 	LowQuotaThreshold float64
-	Exhausted         bool
-	ProviderErrors    bool
-	Cooldown          time.Duration
-	MissedResets      bool
+	// LowQuotaTypeThresholds overrides LowQuotaThreshold for individual quota
+	// types (rolling, daily, weekly, monthly, other). Empty means "use the
+	// default for every type".
+	LowQuotaTypeThresholds map[string]float64
+	Exhausted              bool
+	ProviderErrors         bool
+	Cooldown               time.Duration
+	MissedResets           bool
 }
 
 // SchedConfig controls scheduling and retry behavior.
@@ -139,11 +143,14 @@ type SchedConfig struct {
 
 // Config is the full validated configuration.
 type Config struct {
-	AppEnv       string
-	LogLevel     string
-	Timezone     *time.Location
-	DatabasePath string
-	HTTPTimeout  time.Duration
+	AppEnv   string
+	LogLevel string
+	Timezone *time.Location
+	// DisplayTimezone is used for human-readable Telegram timestamps (KST by
+	// default). Quota instants stay UTC everywhere else.
+	DisplayTimezone *time.Location
+	DatabasePath    string
+	HTTPTimeout     time.Duration
 
 	API      APIConfig
 	Telegram TelegramConfig
@@ -197,6 +204,14 @@ func FromEnv(env map[string]string) (*Config, error) {
 		return nil, fmt.Errorf("config: TIMEZONE %q: unknown time zone", tz)
 	}
 	cfg.Timezone = loc
+	// Telegram messages render wall-clock times in a dedicated zone (KST by
+	// default) while logs keep TIMEZONE; quota instants remain UTC internally.
+	displayTZ := defaultStr(get("TELEGRAM_TIMEZONE"), "Asia/Seoul")
+	displayLoc, err := time.LoadLocation(displayTZ)
+	if err != nil {
+		return nil, fmt.Errorf("config: TELEGRAM_TIMEZONE %q: unknown time zone", displayTZ)
+	}
+	cfg.DisplayTimezone = displayLoc
 
 	cfg.API = APIConfig{
 		Host:            defaultStr(get("API_HOST"), "0.0.0.0"),
@@ -219,13 +234,14 @@ func FromEnv(env map[string]string) (*Config, error) {
 	}
 
 	cfg.Alerts = AlertsConfig{
-		Reset:             mustBool(get, "ALERT_RESET", true),
-		LowQuota:          mustBool(get, "ALERT_LOW_QUOTA", true),
-		LowQuotaThreshold: mustFloat(get, "ALERT_LOW_QUOTA_THRESHOLD", 15),
-		Exhausted:         mustBool(get, "ALERT_EXHAUSTED", true),
-		ProviderErrors:    mustBool(get, "ALERT_PROVIDER_ERRORS", false),
-		Cooldown:          time.Duration(mustInt(get, "ALERT_COOLDOWN_SECONDS", 3600)) * time.Second,
-		MissedResets:      mustBool(get, "ALERT_MISSED_RESETS", true),
+		Reset:                  mustBool(get, "ALERT_RESET", true),
+		LowQuota:               mustBool(get, "ALERT_LOW_QUOTA", true),
+		LowQuotaThreshold:      mustFloat(get, "ALERT_LOW_QUOTA_THRESHOLD", 15),
+		LowQuotaTypeThresholds: mustFloatMap(get, "ALERT_LOW_QUOTA_THRESHOLDS"),
+		Exhausted:              mustBool(get, "ALERT_EXHAUSTED", true),
+		ProviderErrors:         mustBool(get, "ALERT_PROVIDER_ERRORS", false),
+		Cooldown:               time.Duration(mustInt(get, "ALERT_COOLDOWN_SECONDS", 3600)) * time.Second,
+		MissedResets:           mustBool(get, "ALERT_MISSED_RESETS", true),
 	}
 
 	cfg.Sched = SchedConfig{
@@ -552,6 +568,33 @@ func mustFloat(get func(string) string, key string, def float64) float64 {
 		return def
 	}
 	return f
+}
+
+// mustFloatMap parses "rolling=20,weekly=10" into per-type thresholds. Invalid
+// or out-of-range entries are dropped; a dropped override simply falls back to
+// the global threshold.
+func mustFloatMap(get func(string) string, key string) map[string]float64 {
+	raw := get(key)
+	if raw == "" {
+		return nil
+	}
+	out := map[string]float64{}
+	for _, part := range strings.Split(raw, ",") {
+		name, value, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		name = strings.ToLower(strings.TrimSpace(name))
+		f, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+		if err != nil || name == "" || f <= 0 || f > 100 {
+			continue
+		}
+		out[name] = f
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func defaultStr(v, def string) string {

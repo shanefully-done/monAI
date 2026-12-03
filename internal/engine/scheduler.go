@@ -38,6 +38,11 @@ func (s *Scheduler) DueSchedules(ctx context.Context, now time.Time, limit int) 
 // attempt cap, then abandoned.
 func (s *Scheduler) RunDue(ctx context.Context) (int, error) {
 	now := s.e.Now()
+	// Record the pass even when nothing is due: /health reports how recently
+	// the scheduler actually executed, and "never" would hide a stalled loop.
+	if err := s.e.db.SetSchedulerRun(ctx, now); err != nil {
+		s.e.log.Warn("record scheduler run failed", "err", err)
+	}
 	due, err := s.e.db.DueSchedules(ctx, now.Unix(), 50)
 	if err != nil {
 		return 0, err

@@ -1,6 +1,10 @@
 // Package render turns normalized snapshots into Telegram HTML messages.
-// Everything here operates on the provider-independent model; nothing is
-// provider-specific except small emoji/label tables.
+//
+// Every user-facing message the bot sends is produced here: command replies and
+// automated notifications share the same primitives (escaping, provider order,
+// quota rows, progress bars, relative times) so the two can never drift apart.
+// Nothing provider-specific lives in this package beyond small emoji tables and
+// metadata keys adapters already populate.
 package render
 
 import (
@@ -16,26 +20,90 @@ import (
 	"monAI/internal/provider"
 )
 
-// MaxMessageLen is Telegram's hard limit (4096); we stay well under it.
-const MaxMessageLen = 3800
+const (
+	// MaxMessageLen is Telegram's hard limit (4096); we stay well under it.
+	MaxMessageLen = 3800
+	barCells      = 10
+)
 
-var providerEmoji = map[string]string{
-	"zai":      "🟣",
-	"opencode": "🟢",
-	"codex":    "⚫",
-	"claude":   "🟠",
-	"gemini":   "🔷",
+// Env is the presentation context shared by every renderer.
+type Env struct {
+	// Now is the instant the message describes.
+	Now time.Time
+	// Loc is the display time zone (nil renders UTC).
+	Loc *time.Location
+	// StaleAfter is the age at which a snapshot is labelled stale.
+	StaleAfter time.Duration
+	// Low is the remaining-percentage threshold for a low-quota marker; 0
+	// disables the marker.
+	Low float64
+	// LowByType overrides Low for individual quota types (rolling, weekly, …).
+	LowByType map[string]float64
 }
 
-// Emoji returns the provider marker.
-func Emoji(providerID string) string {
+// Threshold returns the low-quota threshold for one quota type.
+func (e Env) Threshold(quotaType string) float64 {
+	if v, ok := e.LowByType[strings.ToLower(quotaType)]; ok {
+		return v
+	}
+	return e.Low
+}
+
+// Location returns the effective display zone.
+func (e Env) Location() *time.Location {
+	if e.Loc == nil {
+		return time.UTC
+	}
+	return e.Loc
+}
+
+// Clock renders the wall clock in the display zone: "14:05 KST".
+func (e Env) Clock(t time.Time) string {
+	local := t.In(e.Location())
+	return local.Format("15:04") + " " + local.Format("MST")
+}
+
+// Stamp renders a date and time in the display zone: "Jan 2 14:05 KST".
+func (e Env) Stamp(t time.Time) string {
+	local := t.In(e.Location())
+	return local.Format("Jan 2 15:04") + " " + local.Format("MST")
+}
+
+// Ago renders how long before Now t happened: "3m ago", "just now".
+func (e Env) Ago(t time.Time) string {
+	if t.IsZero() {
+		return "unknown"
+	}
+	d := e.Now.Sub(t)
+	if d <= 0 {
+		return "just now"
+	}
+	return Countdown(d) + " ago"
+}
+
+// Stale reports whether a snapshot fetched at t is older than StaleAfter.
+func (e Env) Stale(t time.Time) bool {
+	return e.StaleAfter > 0 && !t.IsZero() && e.Now.Sub(t) > e.StaleAfter
+}
+
+var providerEmoji = map[string]string{
+	"codex":    "⚫",
+	"gemini":   "🔷",
+	"claude":   "🟠",
+	"zai":      "🟣",
+	"opencode": "🟢",
+}
+
+// ProviderEmoji returns the provider marker (never empty).
+func ProviderEmoji(providerID string) string {
 	if e, ok := providerEmoji[providerID]; ok {
 		return e
 	}
 	return "⚪"
 }
 
-func typeEmoji(t string) string {
+// TypeEmoji returns the marker for a quota window type.
+func TypeEmoji(t string) string {
 	switch strings.ToLower(t) {
 	case model.TypeRolling, model.TypeHourly:
 		return "⏱"
@@ -50,7 +118,7 @@ func typeEmoji(t string) string {
 	}
 }
 
-// Esc escapes user/provider-controlled text for Telegram HTML.
+// Esc escapes user- and provider-controlled text for Telegram HTML.
 func Esc(s string) string { return html.EscapeString(s) }
 
 // Countdown renders a duration compactly: "2h 14m", "3d 8h", "45s", "now".
@@ -84,43 +152,155 @@ func Countdown(d time.Duration) string {
 	}
 }
 
-// QuotaLine renders one quota's status line(s) without a leading newline.
-func QuotaLine(q model.Quota, now time.Time) string {
+// Bar renders a fixed-width remaining-quota bar.
+func Bar(pct float64) string {
+	if math.IsNaN(pct) {
+		pct = 0
+	}
+	pct = math.Max(0, math.Min(100, pct))
+	filled := int(math.Round(pct / 100 * barCells))
+	return strings.Repeat("█", filled) + strings.Repeat("░", barCells-filled)
+}
+
+// QuotaLabel normalizes a quota's display name: adapters say "5-hour quota",
+// "Weekly quota", "MCP quota"; the bot says "5-hour", "Weekly", "MCP".
+func QuotaLabel(q model.Quota) string {
+	name := strings.TrimSpace(q.Name)
+	if name != "" {
+		lower := strings.ToLower(name)
+		if strings.HasSuffix(lower, " quota") {
+			name = strings.TrimSpace(name[:len(name)-len(" quota")])
+		}
+		if name != "" {
+			return upperFirst(name)
+		}
+	}
+	switch strings.ToLower(q.Type) {
+	case model.TypeRolling, model.TypeHourly:
+		return "5-hour"
+	case model.TypeDaily:
+		return "Daily"
+	case model.TypeWeekly:
+		return "Weekly"
+	case model.TypeMonthly:
+		return "Monthly"
+	default:
+		return "Quota"
+	}
+}
+
+func upperFirst(s string) string {
+	r := []rune(s)
+	if len(r) == 0 {
+		return s
+	}
+	// Leave already-capitalized or non-letter initials alone; only lift ASCII
+	// lowercase so provider-provided casing survives.
+	if r[0] >= 'a' && r[0] <= 'z' {
+		r[0] -= 'a' - 'A'
+	}
+	return string(r)
+}
+
+// lowMark returns the visual indicator for one quota's remaining percentage.
+func (e Env) lowMark(q model.Quota) string {
+	if q.RemainingPercent == nil {
+		return ""
+	}
+	pct := *q.RemainingPercent
+	switch {
+	case pct <= 0.05:
+		return "🚫"
+	case e.Threshold(q.Type) > 0 && pct < e.Threshold(q.Type):
+		return "⚠️"
+	default:
+		return ""
+	}
+}
+
+// quotaValue renders the numeric part of one quota and its effective remaining
+// percentage (nil when the provider did not report enough data).
+func quotaValue(q model.Quota) (string, *float64) {
+	switch {
+	case q.RemainingPercent != nil:
+		pct := *q.RemainingPercent
+		return "<b>" + formatPct(pct) + "%</b>", &pct
+	case q.Remaining != nil && q.Total != nil && *q.Total > 0:
+		pct := *q.Remaining / *q.Total * 100
+		return "<b>" + formatAmount(*q.Remaining) + "</b>/" + formatAmount(*q.Total) + " " +
+			Esc(unitLabel(q.Unit)) + " (" + formatPct(pct) + "%)", &pct
+	case q.Remaining != nil:
+		return "<b>" + formatAmount(*q.Remaining) + "</b> " + Esc(unitLabel(q.Unit)) + " left", nil
+	case q.Used != nil:
+		return "<b>" + formatAmount(*q.Used) + "</b> " + Esc(unitLabel(q.Unit)) + " used", nil
+	default:
+		return "<i>no data</i>", nil
+	}
+}
+
+// QuotaLine renders one quota as a single line: value, bar and reset countdown.
+func QuotaLine(env Env, q model.Quota) string {
 	var b strings.Builder
-	b.WriteString(typeEmoji(q.Type))
-	b.WriteString(" ")
-	b.WriteString(Esc(q.Name))
-	b.WriteString(": ")
+	b.WriteString(TypeEmoji(q.Type))
+	b.WriteString(" <b>")
+	b.WriteString(Esc(QuotaLabel(q)))
+	b.WriteString("</b>")
 
 	switch q.Status {
 	case model.StatusUnsupported:
-		b.WriteString("<i>unsupported</i>")
+		b.WriteString("  <i>not supported</i>")
 		return b.String()
 	case model.StatusUnavailable:
-		b.WriteString("<i>unavailable</i>")
+		b.WriteString("  <i>unavailable</i>")
 		return b.String()
 	case model.StatusError:
-		b.WriteString("<i>error</i>")
+		b.WriteString("  <i>error</i>")
 		return b.String()
 	}
 
-	switch {
-	case q.RemainingPercent != nil:
-		b.WriteString("<b>" + formatPct(*q.RemainingPercent) + "%</b> remaining")
-	case q.Remaining != nil && q.Total != nil && *q.Total > 0:
-		b.WriteString("<b>" + formatAmount(*q.Remaining) + "</b>/" + formatAmount(*q.Total) + " " + Esc(unitLabel(q.Unit)))
-		if pct := model.Percent(q.Remaining, q.Total); pct != nil {
-			b.WriteString(" (" + formatPct(*pct) + "%)")
+	value, pct := quotaValue(q)
+	b.WriteString("  ")
+	if pct != nil {
+		b.WriteString("<code>" + Bar(*pct) + "</code> ")
+		if mark := env.lowMark(q); mark != "" {
+			b.WriteString(mark + " ")
 		}
-	case q.Remaining != nil:
-		b.WriteString("<b>" + formatAmount(*q.Remaining) + "</b> " + Esc(unitLabel(q.Unit)) + " remaining")
-	case q.Used != nil:
-		b.WriteString("<b>" + formatAmount(*q.Used) + "</b> " + Esc(unitLabel(q.Unit)) + " used")
-	default:
-		b.WriteString("<i>no data</i>")
 	}
+	b.WriteString(value)
 	if q.ResetsAt != nil {
-		b.WriteString("\n↳ Resets in <code>" + Countdown(q.ResetsAt.Sub(now)) + "</code>")
+		b.WriteString(" · reset " + Countdown(q.ResetsAt.Sub(env.Now)))
+	}
+	return b.String()
+}
+
+// compactQuota renders a quota for secondary context: no bar, no countdown
+// label, one short line.
+func compactQuota(env Env, q model.Quota) string {
+	var b strings.Builder
+	b.WriteString(TypeEmoji(q.Type))
+	b.WriteString(" ")
+	b.WriteString(Esc(QuotaLabel(q)))
+	switch q.Status {
+	case model.StatusUnsupported:
+		b.WriteString(" <i>not supported</i>")
+		return b.String()
+	case model.StatusUnavailable:
+		b.WriteString(" <i>unavailable</i>")
+		return b.String()
+	case model.StatusError:
+		b.WriteString(" <i>error</i>")
+		return b.String()
+	}
+	value, pct := quotaValue(q)
+	b.WriteString(" ")
+	if pct != nil {
+		if mark := env.lowMark(q); mark != "" {
+			b.WriteString(mark + " ")
+		}
+	}
+	b.WriteString(value)
+	if q.ResetsAt != nil {
+		b.WriteString(" · " + Countdown(q.ResetsAt.Sub(env.Now)))
 	}
 	return b.String()
 }
@@ -150,58 +330,6 @@ func formatAmount(v float64) string {
 	return strconv.FormatFloat(v, 'f', 2, 64)
 }
 
-// AccountBlock renders one account's quota list.
-func AccountBlock(snap *model.Snapshot, stale bool, now time.Time) string {
-	var b strings.Builder
-	b.WriteString(Emoji(snap.ProviderID) + " <b>" + Esc(snap.ProviderName) + "</b>\n")
-	b.WriteString("👤 Account: <b>" + Esc(snap.AccountName) + "</b>")
-	if stale {
-		b.WriteString(" <i>(stale — last fetch " + Esc(Countdown(now.Sub(snap.FetchedAt))) + " ago)</i>")
-	}
-	b.WriteString("\n")
-	quotas := model.SortedQuotas(snap.Quotas)
-	for _, q := range quotas {
-		b.WriteString("\n")
-		b.WriteString(QuotaLine(q, now))
-	}
-	if len(snap.Notes) > 0 {
-		b.WriteString("\n<i>" + Esc(strings.Join(snap.Notes, "; ")) + "</i>")
-	}
-	return b.String()
-}
-
-// Status renders the /status response for the given snapshots (already filtered
-// by the caller). health is keyed by model.AccountKey.
-func Status(snaps []*model.Snapshot, health map[string]HealthInfo, staleAfter time.Duration, now time.Time) string {
-	var b strings.Builder
-	b.WriteString("📊 <b>AI Subscription Status</b>\n")
-	if len(snaps) == 0 {
-		b.WriteString("\n<i>No enabled accounts.</i>")
-		return b.String()
-	}
-	sort.SliceStable(snaps, func(i, j int) bool {
-		oi, oj := provider.Order(snaps[i].ProviderID), provider.Order(snaps[j].ProviderID)
-		if oi != oj {
-			return oi < oj
-		}
-		if snaps[i].ProviderID != snaps[j].ProviderID {
-			return snaps[i].ProviderID < snaps[j].ProviderID
-		}
-		return snaps[i].AccountID < snaps[j].AccountID
-	})
-	for _, snap := range snaps {
-		b.WriteString("\n")
-		h := health[model.AccountKey(snap.ProviderID, snap.AccountID)]
-		stale := now.Sub(snap.FetchedAt) > staleAfter
-		b.WriteString(AccountBlock(snap, stale, now))
-		if h.LastError != "" && h.Status != "ok" {
-			b.WriteString("\n⚠️ <i>last error: " + Esc(h.LastError) + "</i>")
-		}
-		b.WriteString("\n")
-	}
-	return b.String()
-}
-
 // HealthInfo is the renderer's view of account health.
 type HealthInfo struct {
 	Status    string
@@ -210,46 +338,556 @@ type HealthInfo struct {
 	Failures  int
 }
 
-// ResetMessage renders a confirmed reset for exactly one account. It includes
-// only that account's quota windows; stale/unknown entries are labelled rather
-// than presented as current.
-func ResetMessage(snap *model.Snapshot, quotaName string, stale bool, now time.Time) string {
+// --- status ---
+
+// Status renders the /status response for the given snapshots (already filtered
+// by the caller), grouped by provider in canonical order. health is keyed by
+// model.AccountKey.
+func Status(env Env, snaps []*model.Snapshot, health map[string]HealthInfo) string {
 	var b strings.Builder
-	b.WriteString("🔄 <b>" + Esc(snap.ProviderName) + " — " + Esc(quotaName) + " reset</b>\n\n")
-	b.WriteString("👤 Account: <b>" + Esc(snap.AccountName) + "</b>")
-	if stale {
-		b.WriteString(" <i>(data may be stale)</i>")
+	b.WriteString("📊 <b>Subscription status</b>\n<i>")
+	b.WriteString(Esc(env.Clock(env.Now)))
+	b.WriteString("</i>")
+	if len(snaps) == 0 {
+		b.WriteString("\n\n<i>No enabled accounts.</i>")
+		return b.String()
 	}
-	b.WriteString("\n")
-	for _, q := range model.SortedQuotas(snap.Quotas) {
-		b.WriteString("\n")
-		b.WriteString(QuotaLine(q, now))
+	sorted := sortSnapshots(snaps)
+	providers, quotas := 0, 0
+	current := ""
+	for _, snap := range sorted {
+		quotas += len(snap.Quotas)
+		if snap.ProviderID != current {
+			current = snap.ProviderID
+			providers++
+			b.WriteString("\n\n" + ProviderEmoji(snap.ProviderID) + " <b>" +
+				Esc(providerDisplayName(snap)) + "</b>")
+		}
+		plan := PlanOf(snap)
+		b.WriteString("\n\n   👤 <b>" + Esc(accountDisplayName(snap)) + "</b>")
+		if plan != "" {
+			b.WriteString(" · " + Esc(plan))
+		}
+		if env.Stale(snap.FetchedAt) {
+			b.WriteString(" · <i>stale, " + Esc(env.Ago(snap.FetchedAt)) + "</i>")
+		} else if !snap.FetchedAt.IsZero() {
+			b.WriteString(" · <i>updated " + Esc(env.Ago(snap.FetchedAt)) + "</i>")
+		}
+		h := health[model.AccountKey(snap.ProviderID, snap.AccountID)]
+		if h.LastError != "" && h.Status != "ok" {
+			b.WriteString("\n   ⚠️ <i>" + Esc(h.LastError) + "</i>")
+		}
+		quotasOf := model.SortedQuotas(snap.Quotas)
+		if len(quotasOf) == 0 {
+			b.WriteString("\n   <i>no quota data reported</i>")
+		}
+		for _, q := range quotasOf {
+			b.WriteString("\n   " + QuotaLine(env, q))
+		}
+		if notes := displayNotes(snap, plan); notes != "" {
+			b.WriteString("\n   <i>" + Esc(notes) + "</i>")
+		}
+	}
+	b.WriteString("\n\n<i>")
+	b.WriteString(summary(providers, len(sorted), quotas))
+	b.WriteString("</i>")
+	return b.String()
+}
+
+func summary(providers, accounts, quotas int) string {
+	part := func(n int, one, many string) string {
+		if n == 1 {
+			return "1 " + one
+		}
+		return strconv.Itoa(n) + " " + many
+	}
+	return part(providers, "provider", "providers") + " · " +
+		part(accounts, "account", "accounts") + " · " +
+		part(quotas, "quota", "quotas")
+}
+
+// sortSnapshots orders accounts by canonical provider order, then provider ID
+// and account ID so output is stable regardless of storage order.
+func sortSnapshots(snaps []*model.Snapshot) []*model.Snapshot {
+	out := make([]*model.Snapshot, len(snaps))
+	copy(out, snaps)
+	sort.SliceStable(out, func(i, j int) bool {
+		oi, oj := provider.Order(out[i].ProviderID), provider.Order(out[j].ProviderID)
+		if oi != oj {
+			return oi < oj
+		}
+		if out[i].ProviderID != out[j].ProviderID {
+			return out[i].ProviderID < out[j].ProviderID
+		}
+		return out[i].AccountID < out[j].AccountID
+	})
+	return out
+}
+
+func providerDisplayName(snap *model.Snapshot) string {
+	if strings.TrimSpace(snap.ProviderName) != "" {
+		return snap.ProviderName
+	}
+	return snap.ProviderID
+}
+
+func accountDisplayName(snap *model.Snapshot) string {
+	if strings.TrimSpace(snap.AccountName) != "" {
+		return snap.AccountName
+	}
+	return snap.AccountID
+}
+
+// planMetadataKeys are the keys adapters already use for the subscription plan.
+// A plan is only shown when a provider actually reported one.
+var planMetadataKeys = []string{"plan_level", "plan_type", "plan", "tier", "tier_id", "tierId"}
+
+// PlanOf extracts a plan/tier label from quota metadata, or "" when the
+// provider reported none.
+func PlanOf(snap *model.Snapshot) string {
+	for _, q := range snap.Quotas {
+		for _, key := range planMetadataKeys {
+			raw, ok := q.Metadata[key]
+			if !ok {
+				continue
+			}
+			value := strings.TrimSpace(fmt.Sprint(raw))
+			if value == "" || strings.EqualFold(value, "unknown") || value == "<nil>" {
+				continue
+			}
+			return strings.ToUpper(value)
+		}
+	}
+	return ""
+}
+
+// displayNotes joins snapshot notes, dropping the plan note already shown as a
+// dedicated field.
+func displayNotes(snap *model.Snapshot, plan string) string {
+	var kept []string
+	for _, note := range snap.Notes {
+		if plan != "" && strings.HasPrefix(strings.ToLower(note), "plan level:") {
+			continue
+		}
+		if strings.TrimSpace(note) != "" {
+			kept = append(kept, note)
+		}
+	}
+	return strings.Join(kept, " · ")
+}
+
+// --- reset notification ---
+
+// ResetItem names one quota confirmed to have reset.
+type ResetItem struct {
+	QuotaID string
+	Name    string
+}
+
+// Reset renders a confirmed reset for exactly one account. Only the quotas
+// listed in resets are presented as reset; the account's other windows appear
+// as clearly separated secondary context.
+func Reset(env Env, snap *model.Snapshot, resets []ResetItem) string {
+	var b strings.Builder
+	b.WriteString("🔄 <b>" + Esc(providerDisplayName(snap)) + "</b> · " +
+		Esc(accountDisplayName(snap)))
+	if env.Stale(snap.FetchedAt) {
+		b.WriteString("\n<i>⚠️ cached data, " + Esc(env.Ago(snap.FetchedAt)) + "</i>")
+	}
+	queried := model.SortedQuotas(snap.Quotas)
+	seen := map[string]bool{}
+	for _, item := range resets {
+		q := findQuota(queried, item.QuotaID)
+		name := item.Name
+		if name == "" && q != nil {
+			name = QuotaLabel(*q)
+		}
+		if name == "" {
+			name = item.QuotaID
+		}
+		b.WriteString("\n✅ <b>" + Esc(QuotaLabel(model.Quota{Name: name})) + "</b>")
+		if q == nil {
+			b.WriteString(" — reset confirmed")
+			continue
+		}
+		seen[q.ID] = true
+		value, pct := quotaValue(*q)
+		if pct != nil {
+			b.WriteString(" — " + value + " remaining")
+		} else {
+			b.WriteString(" — reset confirmed")
+		}
+		if q.ResetsAt != nil {
+			b.WriteString(" · next " + Countdown(q.ResetsAt.Sub(env.Now)))
+		}
+	}
+	var other []string
+	for _, q := range queried {
+		if seen[q.ID] {
+			continue
+		}
+		other = append(other, compactQuota(env, q))
+	}
+	if len(other) > 0 {
+		b.WriteString("\n\n<i>Other quotas:</i>\n" + strings.Join(other, "\n"))
 	}
 	return b.String()
 }
 
-// AlertMessage renders low-quota / exhausted / provider error or recovery
+func findQuota(quotas []model.Quota, id string) *model.Quota {
+	for i := range quotas {
+		if quotas[i].ID == id {
+			return &quotas[i]
+		}
+	}
+	return nil
+}
+
+// --- alerts ---
+
+// Alert renders low-quota, exhausted, provider-error and recovery
 // notifications, scoped to one account.
-func AlertMessage(kind string, snap *model.Snapshot, q *model.Quota, detail string, now time.Time) string {
-	var b strings.Builder
+func Alert(env Env, kind string, snap *model.Snapshot, q *model.Quota, detail string) string {
+	var title, icon string
 	switch kind {
 	case "low_quota":
-		b.WriteString("⚠️ <b>" + Esc(snap.ProviderName) + " — low quota</b>\n\n")
+		icon, title = "⚠️", "<b>Low quota</b>"
 	case "exhausted":
-		b.WriteString("🚫 <b>" + Esc(snap.ProviderName) + " — quota exhausted</b>\n\n")
+		icon, title = "🚫", "<b>Quota exhausted</b>"
 	case "provider_error":
-		b.WriteString("❗️ <b>" + Esc(snap.ProviderName) + " — account unavailable</b>\n\n")
+		icon, title = "❗️", "<b>Account unreachable</b>"
 	case "provider_recovered":
-		b.WriteString("✅ <b>" + Esc(snap.ProviderName) + " — account recovered</b>\n\n")
+		icon, title = "✅", "<b>Account recovered</b>"
 	default:
-		b.WriteString("ℹ️ <b>" + Esc(snap.ProviderName) + "</b>\n\n")
+		icon, title = "ℹ️", "<b>Account notice</b>"
 	}
-	b.WriteString("👤 Account: <b>" + Esc(snap.AccountName) + "</b>\n")
+	var b strings.Builder
+	b.WriteString(icon + " " + title + " — " + Esc(providerDisplayName(snap)) +
+		" · " + Esc(accountDisplayName(snap)))
 	if q != nil {
-		b.WriteString("\n" + QuotaLine(*q, now))
+		b.WriteString("\n" + QuotaLine(env, *q))
 	}
 	if detail != "" {
-		b.WriteString("\n\n<i>" + Esc(detail) + "</i>")
+		b.WriteString("\n<i>" + Esc(detail) + "</i>")
+	}
+	return b.String()
+}
+
+// --- refresh result ---
+
+// RefreshResult is one account's outcome of a manual refresh.
+type RefreshResult struct {
+	ProviderID   string
+	ProviderName string
+	AccountID    string
+	AccountName  string
+	// Snapshot is the freshly fetched snapshot, or the cached one for a failed
+	// account (nil when nothing was ever fetched).
+	Snapshot *model.Snapshot
+	// Err is the fetch error, empty on success.
+	Err string
+	// Cooldown marks a skipped account and how long is left.
+	Cooldown time.Duration
+}
+
+// Refresh renders the outcome of a manual refresh, grouped by provider.
+func Refresh(env Env, results []RefreshResult) string {
+	var b strings.Builder
+	ok, failed, skipped := 0, 0, 0
+	for _, r := range results {
+		switch {
+		case r.Cooldown > 0:
+			skipped++
+		case r.Err != "":
+			failed++
+		default:
+			ok++
+		}
+	}
+	b.WriteString("🔄 <b>Refresh</b> · ")
+	b.WriteString(strconv.Itoa(ok) + "/" + strconv.Itoa(len(results)) + " accounts updated")
+
+	order := make([]RefreshResult, len(results))
+	copy(order, results)
+	sort.SliceStable(order, func(i, j int) bool {
+		oi, oj := provider.Order(order[i].ProviderID), provider.Order(order[j].ProviderID)
+		if oi != oj {
+			return oi < oj
+		}
+		if order[i].ProviderID != order[j].ProviderID {
+			return order[i].ProviderID < order[j].ProviderID
+		}
+		return order[i].AccountID < order[j].AccountID
+	})
+	current := ""
+	for _, r := range order {
+		name := r.ProviderName
+		if name == "" {
+			name = r.ProviderID
+		}
+		if r.ProviderID != current {
+			current = r.ProviderID
+			b.WriteString("\n\n" + ProviderEmoji(r.ProviderID) + " <b>" + Esc(name) + "</b>")
+		}
+		account := r.AccountName
+		if account == "" {
+			account = r.AccountID
+		}
+		b.WriteString("\n   ")
+		switch {
+		case r.Cooldown > 0:
+			b.WriteString("⏳ <b>" + Esc(account) + "</b> — cooldown, " +
+				Countdown(r.Cooldown) + " left")
+		case r.Err != "":
+			b.WriteString("❗️ <b>" + Esc(account) + "</b> — " + Esc(r.Err))
+			if r.Snapshot != nil && !r.Snapshot.FetchedAt.IsZero() {
+				b.WriteString("\n      <i>cached data, " + Esc(env.Ago(r.Snapshot.FetchedAt)) + "</i>")
+			} else {
+				b.WriteString("\n      <i>no cached data</i>")
+			}
+		default:
+			b.WriteString("✅ <b>" + Esc(account) + "</b>")
+			if values := percentSummary(r.Snapshot, env); values != "" {
+				b.WriteString(" — " + values)
+			} else {
+				b.WriteString(" — updated")
+			}
+		}
+	}
+	b.WriteString("\n\n<i>")
+	switch {
+	case failed > 0 && ok > 0:
+		b.WriteString("✅ " + strconv.Itoa(ok) + " refreshed · ❗️ " + strconv.Itoa(failed) + " failed")
+	case failed > 0:
+		b.WriteString("❗️ " + strconv.Itoa(failed) + " failed")
+	default:
+		b.WriteString("✅ " + strconv.Itoa(ok) + " refreshed")
+	}
+	if skipped > 0 {
+		b.WriteString(" · ⏳ " + strconv.Itoa(skipped) + " skipped")
+	}
+	b.WriteString("</i>")
+	return b.String()
+}
+
+// percentSummary lists each quota's remaining percentage compactly.
+func percentSummary(snap *model.Snapshot, env Env) string {
+	if snap == nil {
+		return ""
+	}
+	var parts []string
+	for _, q := range model.SortedQuotas(snap.Quotas) {
+		if q.Status != model.StatusAvailable {
+			continue
+		}
+		label := Esc(QuotaLabel(q))
+		switch {
+		case q.RemainingPercent != nil:
+			value := ""
+			if mark := env.lowMark(q); mark != "" {
+				value = mark + " "
+			}
+			parts = append(parts, label+" <b>"+value+formatPct(*q.RemainingPercent)+"%</b>")
+		case q.Remaining != nil:
+			parts = append(parts, label+" <b>"+formatAmount(*q.Remaining)+"</b>")
+		}
+	}
+	return strings.Join(parts, " · ")
+}
+
+// --- health ---
+
+// AccountHealth is one account's operational state.
+type AccountHealth struct {
+	ProviderID   string
+	ProviderName string
+	AccountID    string
+	AccountName  string
+	Status       string
+	LastError    string
+	LastOK       *time.Time
+	Failures     int
+}
+
+// HealthReport is everything /health displays. Only tracked values are set;
+// unknown instants stay nil and render as "unknown".
+type HealthReport struct {
+	PendingChecks    int
+	PendingNotifs    int
+	ConfirmedResets  int
+	LastResetAt      *time.Time
+	LastSchedulerRun *time.Time
+	NextCheckAt      *time.Time
+	LastDeliveryAt   *time.Time
+	Accounts         []AccountHealth
+	DBError          string
+}
+
+// State derives overall service health from account health. It is deliberately
+// separate from per-account connectivity: a degraded provider does not mean the
+// service is down.
+func (r HealthReport) State() string {
+	switch {
+	case r.DBError != "":
+		return "Down"
+	case len(r.Accounts) == 0:
+		return "Operational"
+	}
+	failing := 0
+	for _, a := range r.Accounts {
+		if a.Status != "ok" {
+			failing++
+		}
+	}
+	switch failing {
+	case 0:
+		return "Operational"
+	case len(r.Accounts):
+		return "Down"
+	default:
+		return "Degraded"
+	}
+}
+
+// Connectivity maps one account's stored health to an operational label.
+func Connectivity(h AccountHealth) (emoji, label string) {
+	switch {
+	case h.Status == "ok":
+		return "🟢", "connected"
+	case h.Status == "" || h.Status == "unknown":
+		return "⚪", "unknown"
+	case looksLikeAuthError(h.LastError):
+		return "🔴", "authentication error"
+	default:
+		return "🔴", "unreachable"
+	}
+}
+
+// authMarkers classify a stored error without re-parsing provider responses.
+var authMarkers = []string{
+	"authentication failed", "unauthorized", "invalid api key", "invalid token",
+	" 401", " 403",
+}
+
+func looksLikeAuthError(errText string) bool {
+	lower := strings.ToLower(errText)
+	for _, marker := range authMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// Health renders the /health response.
+func Health(env Env, r HealthReport) string {
+	var b strings.Builder
+	b.WriteString("🩺 <b>Service health</b> · <b>" + r.State() + "</b>\n<i>" +
+		Esc(env.Clock(env.Now)) + "</i>")
+	if r.DBError != "" {
+		b.WriteString("\n❗️ <i>" + Esc(r.DBError) + "</i>")
+	}
+
+	b.WriteString("\n\n<b>Scheduler</b>")
+	b.WriteString("\n• Pending reset checks <b>" + strconv.Itoa(r.PendingChecks) + "</b>")
+	if r.NextCheckAt != nil {
+		b.WriteString("\n• Next check <i>" + Countdown(r.NextCheckAt.Sub(env.Now)) + "</i>")
+	}
+	if r.LastSchedulerRun != nil {
+		b.WriteString("\n• Last run <i>" + env.Ago(*r.LastSchedulerRun) + "</i>")
+	} else {
+		b.WriteString("\n• Last run <i>not yet</i>")
+	}
+	b.WriteString("\n• Confirmed resets <b>" + strconv.Itoa(r.ConfirmedResets) + "</b>")
+	if r.LastResetAt != nil {
+		b.WriteString(" · last <i>" + env.Ago(*r.LastResetAt) + "</i>")
+	}
+
+	b.WriteString("\n\n<b>Notifications</b>")
+	b.WriteString("\n• Pending <b>" + strconv.Itoa(r.PendingNotifs) + "</b>")
+	if r.LastDeliveryAt != nil {
+		b.WriteString("\n• Last delivery <i>" + env.Ago(*r.LastDeliveryAt) + "</i>")
+	} else {
+		b.WriteString("\n• Last delivery <i>none yet</i>")
+	}
+
+	b.WriteString("\n\n<b>Accounts</b>")
+	if len(r.Accounts) == 0 {
+		b.WriteString("\n<i>No enabled accounts.</i>")
+		return b.String()
+	}
+	latest := (*time.Time)(nil)
+	for _, a := range r.Accounts {
+		if a.LastOK != nil && (latest == nil || a.LastOK.After(*latest)) {
+			latest = a.LastOK
+		}
+	}
+	if latest != nil {
+		b.WriteString(" · last success <i>" + env.Ago(*latest) + "</i>")
+	}
+	for _, a := range r.Accounts {
+		emoji, label := Connectivity(a)
+		name := a.ProviderName
+		if name == "" {
+			name = a.ProviderID
+		}
+		account := a.AccountName
+		if account == "" {
+			account = a.AccountID
+		}
+		b.WriteString("\n" + emoji + " <b>" + Esc(name) + "</b> · " + Esc(account) + " — " + label)
+		if a.Failures > 0 {
+			b.WriteString(" · " + strconv.Itoa(a.Failures) + " fails")
+		} else if a.LastOK != nil {
+			b.WriteString(" · " + env.Ago(*a.LastOK))
+		}
+		if a.LastError != "" && a.Status != "ok" {
+			b.WriteString("\n   <i>" + Esc(a.LastError) + "</i>")
+		}
+	}
+	return b.String()
+}
+
+// --- help ---
+
+// Command is one /help entry; the bot's command table fills it in.
+type Command struct {
+	Name        string
+	Usage       string
+	Description string
+}
+
+// ProviderRef is one provider line of /help.
+type ProviderRef struct {
+	ID   string
+	Name string
+}
+
+// Help renders the command overview.
+func Help(intro string, cmds []Command, providers []ProviderRef) string {
+	var b strings.Builder
+	b.WriteString("🤖 <b>monAI</b>")
+	if intro != "" {
+		b.WriteString("\n<i>" + Esc(intro) + "</i>")
+	}
+	b.WriteString("\n\n<b>Commands</b>")
+	for _, c := range cmds {
+		b.WriteString("\n<b>/" + Esc(c.Name) + "</b>")
+		if c.Usage != "" {
+			b.WriteString(" " + Esc(c.Usage))
+		}
+		b.WriteString(" — " + Esc(c.Description))
+	}
+	if len(providers) > 0 {
+		ordered := make([]ProviderRef, len(providers))
+		copy(ordered, providers)
+		sort.SliceStable(ordered, func(i, j int) bool {
+			return provider.Order(ordered[i].ID) < provider.Order(ordered[j].ID)
+		})
+		b.WriteString("\n\n<b>Providers</b>")
+		for _, p := range ordered {
+			b.WriteString("\n" + ProviderEmoji(p.ID) + " " + Esc(p.Name))
+		}
 	}
 	return b.String()
 }
@@ -269,10 +907,11 @@ func Chunks(msg string) []string {
 				cur.Reset()
 			}
 		}
-		// A single over-long line is hard-split.
+		// A single over-long line is hard-split outside any HTML tag.
 		for len(line) > MaxMessageLen {
-			out = append(out, line[:MaxMessageLen])
-			line = line[MaxMessageLen:]
+			cut := safeCut(line, MaxMessageLen)
+			out = append(out, line[:cut])
+			line = line[cut:]
 		}
 		cur.WriteString(line)
 		cur.WriteString("\n")
@@ -281,4 +920,24 @@ func Chunks(msg string) []string {
 		out = append(out, strings.TrimRight(cur.String(), "\n"))
 	}
 	return out
+}
+
+// safeCut returns the largest split offset <= max that is not inside an HTML
+// tag, so chunking never produces an unbalanced entity.
+func safeCut(s string, max int) int {
+	if max <= 0 {
+		return 1
+	}
+	open, closeAt := strings.LastIndexByte(s[:max], '<'), strings.LastIndexByte(s[:max], '>')
+	if open > closeAt {
+		// max lands inside a tag: cut before it when there is room, otherwise
+		// take the whole tag so the next chunk starts on content.
+		if open > 0 {
+			return open
+		}
+		if end := strings.IndexByte(s, '>'); end >= 0 && end+1 < len(s) {
+			return end + 1
+		}
+	}
+	return max
 }

@@ -342,6 +342,9 @@ func (e *Engine) confirmIfResetObserved(ctx context.Context, acct config.Account
 }
 
 // evaluateAlerts applies threshold/exhaustion alerts with crossing detection.
+// A low-quota condition is announced once per threshold crossing: the persisted
+// alert state is the dedupe, so repeated fetches inside the same band stay quiet
+// while a later reset (which returns the state to normal) allows a new alert.
 func (e *Engine) evaluateAlerts(ctx context.Context, acct config.AccountConfig, snap *model.Snapshot, q *model.Quota, had bool, prev store.QuotaState) {
 	if q.Kind != model.KindQuota || q.RemainingPercent == nil || q.Status != model.StatusAvailable {
 		return
@@ -351,12 +354,12 @@ func (e *Engine) evaluateAlerts(ctx context.Context, acct config.AccountConfig, 
 	if !had || prevAlert == "" {
 		prevAlert = "normal"
 	}
-	threshold := e.cfg.Alerts.LowQuotaThreshold
+	threshold := e.lowThreshold(*q)
 	newState := "normal"
 	switch {
 	case remaining <= 0.0001:
 		newState = "exhausted"
-	case remaining < threshold:
+	case threshold > 0 && remaining < threshold:
 		newState = "low"
 	}
 	if newState == prevAlert {
@@ -373,24 +376,34 @@ func (e *Engine) evaluateAlerts(ctx context.Context, acct config.AccountConfig, 
 	if newState == "normal" {
 		return
 	}
-	if prevAlert == "exhausted" && newState == "low" {
-		// Recovered from exhaustion but still low: allow a fresh low alert.
-	}
 	kind := "low_quota"
-	dedupe := fmt.Sprintf("%s:%s:%s:%s:%d", acct.ProviderID, acct.ID, q.ID, kind, int64(remaining/10))
-	var enabled bool
+	enabled := e.cfg.Alerts.LowQuota
+	dedupe := fmt.Sprintf("%s:%s:%s:low:%d:%d", acct.ProviderID, acct.ID, q.ID,
+		e.resetCycleID(q), int64(remaining/10))
 	if newState == "exhausted" {
 		kind = "exhausted"
-		dedupe = fmt.Sprintf("%s:%s:%s:exhausted:%d", acct.ProviderID, acct.ID, q.ID, e.resetCycleID(q))
 		enabled = e.cfg.Alerts.Exhausted
-	} else {
-		enabled = e.cfg.Alerts.LowQuota
+		dedupe = fmt.Sprintf("%s:%s:%s:exhausted:%d", acct.ProviderID, acct.ID, q.ID, e.resetCycleID(q))
 	}
 	if !enabled {
 		return
 	}
-	payload, _ := json.Marshal(map[string]any{"quota_id": q.ID, "quota_name": q.Name, "remaining_percent": remaining})
+	payload, _ := json.Marshal(map[string]any{
+		"quota_id": q.ID, "quota_name": q.Name, "remaining_percent": remaining,
+		"threshold": threshold, "reset_at": e.resetCycleID(q),
+	})
 	e.enqueueNotification(ctx, kind, acct, q.ID, dedupe, payload)
+}
+
+// lowThreshold returns the low-quota threshold for one quota type, falling back
+// to the global value. A zero result disables the low-quota marker entirely.
+func (e *Engine) lowThreshold(q model.Quota) float64 {
+	if len(e.cfg.Alerts.LowQuotaTypeThresholds) > 0 {
+		if v, ok := e.cfg.Alerts.LowQuotaTypeThresholds[strings.ToLower(q.Type)]; ok {
+			return v
+		}
+	}
+	return e.cfg.Alerts.LowQuotaThreshold
 }
 
 // resetCycleID buckets exhaustion alerts to the current reset window so a reset

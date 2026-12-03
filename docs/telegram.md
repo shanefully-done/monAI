@@ -26,6 +26,9 @@ at most a bare rejection inside a chat that is already allowlisted.
 | `/refresh <provider> [account]` | targeted refresh |
 | `/health` | scheduler, queue and per-account health |
 
+`/help` lists the same commands with their arguments and the supported
+providers in canonical order.
+
 `/refresh` respects a 60-second per-account cooldown, so it cannot be used to
 hammer a provider.
 
@@ -37,57 +40,136 @@ affects command handling.
 ## Message format
 
 HTML parse mode, so provider and account names are escaped. Long output is split
-below the 4096-character limit.
+below the 4096-character limit without breaking an HTML tag.
+
+All formatting lives in `internal/render`, and commands and automated
+notifications share the same primitives, so both surfaces look alike. Providers
+always appear in this order: Codex / ChatGPT, Gemini, Claude, GLM Coding Plan,
+OpenCode Go. Timestamps use `TELEGRAM_TIMEZONE` (Asia/Seoul by default) and
+relative times are shown everywhere (`2h 31m`, `3d 3h`).
+
+### /status
+
+Accounts are grouped under one provider heading; quotas are ordered 5-hour,
+Weekly, Monthly, MCP and each gets a progress bar, remaining value and time to
+reset. Unsupported or missing windows are labelled instead of being dropped or
+shown as zero. A summary closes the message.
 
 ```
-📊 AI Subscription Status
+📊 Subscription status
+14:31 KST
+
+⚫ Codex / ChatGPT
+
+   👤 Main · updated 2m ago
+   ⏱ 5-hour  ███████░░░ 71% · reset 2h 31m
+   📅 Weekly  ███░░░░░░░ 34% · reset 3d 3h
 
 🟣 GLM Coding Plan
-👤 Account: Personal
 
-⏱ 5-hour quota: 99% remaining
-↳ Resets in 3h 14m
-📅 Weekly quota: 38% remaining
-↳ Resets in 3d 23h
-📊 MCP quota: 94.5% remaining
-↳ Resets in 26d 23h
+   👤 Personal · MAX · stale, 1h 30m ago
+   ⏱ 5-hour  █░░░░░░░░░ ⚠️ 9% · reset 45m
+   📅 Weekly  ██████░░░░ 62% · reset 3d 8h
+   📊 MCP  █████████░ 94.5% · reset 26d
+
+2 providers · 2 accounts · 5 quotas
 ```
 
-Reset notification, scoped to the affected window:
+A plan/tier line only appears when the provider reports one.
+
+### Reset notification
+
+Shorter than `/status`: only the windows actually confirmed as reset are
+presented, with their restored value. Untouched windows follow as clearly
+separated secondary context. Several windows resetting for one account in the
+same pass produce a single message.
 
 ```
-🔄 GLM Coding Plan — 5-hour quota reset
+🔄 GLM Coding Plan · Personal
+✅ 5-hour — 100% remaining · next 5h
 
-👤 Account: Personal
-
-⏱ 5-hour quota: 100% remaining
-↳ Resets in 5h
-📅 Weekly quota: 38% remaining
-↳ Resets in 3d 23h
+Other quotas:
+📅 Weekly 62% · 3d 8h
 ```
+
+### /refresh
+
+Success/failure counts first, then each account with its refreshed values. A
+failed account shows its error and whether cached data (and how old) is being
+displayed. Partial failures never hide successful accounts.
+
+```
+🔄 Refresh · 1/2 accounts updated
+
+🟣 GLM Coding Plan
+   ✅ Personal — 5-hour 71% · Weekly 62%
+   ❗️ Work — zai: 502 bad gateway
+      cached data, 12m ago
+
+✅ 1 refreshed · ❗️ 1 failed
+```
+
+### /health
+
+Service state, scheduler and notification queue, then per-account
+connectivity. Service state (Operational / Degraded / Down) is derived from
+account health but never conflated with it: one unreachable provider makes the
+service *Degraded*, not Down.
+
+```
+🩺 Service health · Degraded
+14:31 KST
+
+Scheduler
+• Pending reset checks 4
+• Next check 48m
+• Last run 12s ago
+• Confirmed resets 12 · last 6h ago
+
+Notifications
+• Pending 0
+• Last delivery 6h ago
+
+Accounts · last success 2m ago
+🟢 Codex / ChatGPT · Main — connected · 2m ago
+🔴 GLM Coding Plan · Personal — authentication error · 7 fails
+```
+
+Account states are connected, unreachable, authentication error, or unknown.
+Only tracked metrics are shown; a value that has never been recorded reads
+"not yet" / "none yet" rather than a fabricated timestamp.
 
 ## Notification types
 
 | Type | When | Repeats |
 |---|---|---|
 | reset | a window is verified as reset | once per reset instant |
-| low quota | remaining falls below the threshold | once per threshold crossing |
+| low quota | remaining crosses below the threshold | once per crossing |
 | exhausted | remaining reaches zero | once per reset cycle |
 | provider error | 3 consecutive fetch failures | at most hourly |
 | recovery | first success after a failure | once per recovery |
 
+Low-quota thresholds can be set per window type with
+`ALERT_LOW_QUOTA_THRESHOLDS` (for example `rolling=25,weekly=10`); a type
+without an override uses `ALERT_LOW_QUOTA_THRESHOLD`. Dedupe uses the persisted
+alert state, so repeated fetches inside the same band stay quiet and a reset —
+which returns the state to normal — allows a later alert. Every low-quota
+notification states its remaining percentage and time to reset.
+
 The first observation of an account only records a baseline, so a fresh install
 never announces a pre-existing condition.
 
-Notifications are stored before delivery and marked delivered only after Telegram
-confirms receipt. A Telegram outage delays messages; it never loses them, and a
-delivered message is never resent.
+Notifications are stored before delivery and marked delivered only after
+Telegram confirms receipt. A Telegram outage delays messages; it never loses
+them, and a delivered message is never resent. Confirmed resets are also kept in
+a reset history table, which backs the counters in `/health` and is available
+for later usage analysis.
 
 ## Staleness
 
 Values are marked stale when the last successful fetch is older than
-`STALE_AFTER_SECONDS`. Stale snapshots are still shown, with an explicit marker,
-rather than being hidden or presented as current.
+`STALE_AFTER_SECONDS`. Stale snapshots are still shown, with an explicit marker
+and the age of the last fetch, rather than being hidden or presented as current.
 
 ## Troubleshooting
 

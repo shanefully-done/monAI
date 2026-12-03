@@ -26,6 +26,11 @@ func (f *fakeAdapter) ID() string                    { return "fake" }
 func (f *fakeAdapter) Name() string                  { return "Fake Provider" }
 func (f *fakeAdapter) RequiredCredentials() []string { return []string{"token"} }
 func (f *fakeAdapter) Fetch(ctx context.Context, req provider.FetchRequest) (*model.Snapshot, error) {
+	// One account is deliberately broken so /refresh partial failures can be
+	// rendered without a second adapter.
+	if req.Account.AccountID == "work" {
+		return nil, fmt.Errorf("fake: 503 upstream <down>")
+	}
 	cp := *f.snap
 	cp.Quotas = append([]model.Quota(nil), f.snap.Quotas...)
 	cp.FetchedAt = f.snap.FetchedAt
@@ -153,7 +158,7 @@ func TestHelpAndUnknown(t *testing.T) {
 func TestHealthCommand(t *testing.T) {
 	e := newEnv(t, 111, 222)
 	out := e.bot.HandleCommand(context.Background(), "/health")
-	for _, want := range []string{"Service health", "Pending reset checks", "fake"} {
+	for _, want := range []string{"Service health", "Pending reset checks", "Fake Provider", "Personal", "connected"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("health missing %q:\n%s", want, out)
 		}

@@ -1,9 +1,12 @@
 // Package bot implements the Telegram command interface with long polling.
+//
+// Command handlers only resolve data (which accounts, which snapshots) and
+// build the small view structs from internal/render; all formatting lives in
+// that package so command replies and automated notifications stay consistent.
 package bot
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -164,7 +167,18 @@ func (b *Bot) HandleCommand(ctx context.Context, text string) string {
 	case "health", "ping":
 		return b.healthText(ctx, now)
 	default:
-		return "Unknown command. Try /help"
+		return "❔ Unknown command. Try /help"
+	}
+}
+
+// Env is the presentation context for every reply.
+func (b *Bot) Env(now time.Time) render.Env {
+	return render.Env{
+		Now:        now,
+		Loc:        b.cfg.DisplayTimezone,
+		StaleAfter: time.Duration(b.cfg.Sched.StaleAfterSeconds) * time.Second,
+		Low:        b.cfg.Alerts.LowQuotaThreshold,
+		LowByType:  b.cfg.Alerts.LowQuotaTypeThresholds,
 	}
 }
 
@@ -188,6 +202,9 @@ var commandTable = []commandSpec{
 	{Name: "health", Description: "Service and scheduler health"},
 	{Name: "help", Description: "Show available commands"},
 }
+
+// botIntro is the one-line description shown by /help.
+const botIntro = "Monitors AI subscription quotas and confirms each reset."
 
 // MenuCommands returns the command menu published to Telegram.
 func MenuCommands() []telegram.BotCommand {
@@ -228,23 +245,22 @@ func (b *Bot) registerCommands(ctx context.Context) {
 }
 
 func (b *Bot) helpText() string {
-	lines := []string{
-		"🤖 <b>monAI</b>",
-		"",
-		"<b>Commands</b>",
-	}
+	cmds := make([]render.Command, 0, len(commandTable))
 	for _, c := range commandTable {
-		line := "/" + render.Esc(c.Name)
-		if c.Usage != "" {
-			line += " " + render.Esc(c.Usage)
-		}
-		line += " — " + render.Esc(c.Description)
-		lines = append(lines, line)
+		cmds = append(cmds, render.Command{Name: c.Name, Usage: c.Usage, Description: c.Description})
 	}
-	lines = append(lines, "", "<i>Providers:</i> "+render.Esc(strings.Join(b.providerList(), ", ")))
-	return strings.Join(lines, "\n")
+	var providers []render.ProviderRef
+	for _, id := range b.providerList() {
+		name := id
+		if a, ok := b.eng.Registry().Get(id); ok {
+			name = a.Name()
+		}
+		providers = append(providers, render.ProviderRef{ID: id, Name: name})
+	}
+	return render.Help(botIntro, cmds, providers)
 }
 
+// statusText resolves snapshots and hands them to the renderer.
 func (b *Bot) statusText(ctx context.Context, args []string, now time.Time) string {
 	snaps, err := b.eng.DB().LatestSnapshots(ctx)
 	if err != nil {
@@ -277,50 +293,74 @@ func (b *Bot) statusText(ctx context.Context, args []string, now time.Time) stri
 	}
 	if len(args) > 0 && len(filtered) == 0 {
 		if len(args) > 1 {
-			return fmt.Sprintf("🔍 No enabled account <b>%s</b> under provider <b>%s</b>.", render.Esc(args[1]), render.Esc(args[0]))
+			return "🔍 No enabled account <b>" + render.Esc(args[1]) + "</b> under <b>" + render.Esc(args[0]) + "</b>."
 		}
-		return fmt.Sprintf("🔍 No enabled provider <b>%s</b>.", render.Esc(args[0]))
+		return "🔍 No enabled provider <b>" + render.Esc(args[0]) + "</b>."
 	}
-	staleAfter := time.Duration(b.eng.Config().Sched.StaleAfterSeconds) * time.Second
-	return render.Status(filtered, hin, staleAfter, now)
+	return render.Status(b.Env(now), filtered, hin)
 }
 
+// healthText resolves operational state and hands it to the renderer. Every
+// metric shown is stored; unknown instants are omitted rather than guessed.
 func (b *Bot) healthText(ctx context.Context, now time.Time) string {
 	db := b.eng.DB()
-	scheds, _ := db.PendingScheduleCount(ctx)
-	notifs, _ := db.PendingNotificationCount(ctx)
-	events, _ := db.CountResetEvents(ctx)
-	health, _ := db.AllHealth(ctx)
-	var bld strings.Builder
-	bld.WriteString("🩺 <b>Service health</b>\n\n")
-	bld.WriteString(fmt.Sprintf("⏱ Time: <code>%s</code>\n", now.Format(time.RFC3339)))
-	bld.WriteString(fmt.Sprintf("🗓 Pending reset checks: <b>%d</b>\n", scheds))
-	bld.WriteString(fmt.Sprintf("📨 Pending notifications: <b>%d</b>\n", notifs))
-	bld.WriteString(fmt.Sprintf("🔄 Confirmed resets recorded: <b>%d</b>\n", events))
-	if len(health) > 0 {
-		bld.WriteString("\n<b>Accounts</b>\n")
-		for _, a := range b.eng.Config().EnabledAccounts() {
-			h := health[model.AccountKey(a.ProviderID, a.ID)]
-			status := h.Status
-			if status == "" {
-				status = "unknown"
-			}
-			icon := "✅"
-			if status != "ok" {
-				icon = "❗️"
-			}
-			line := fmt.Sprintf("%s <b>%s</b> / %s — %s", icon, render.Esc(a.ProviderID), render.Esc(a.Name), render.Esc(status))
-			if h.LastSuccessAt != nil {
-				line += ", last ok " + render.Countdown(now.Sub(*h.LastSuccessAt)) + " ago"
-			}
-			bld.WriteString(line + "\n")
+	report := render.HealthReport{}
+	var dbErr string
+	get := func(err error) {
+		if err != nil && dbErr == "" {
+			dbErr = "some health metrics could not be read"
 		}
 	}
-	return bld.String()
+	report.DBError = ""
+	checks, err := db.PendingScheduleCount(ctx)
+	get(err)
+	report.PendingChecks = checks
+	notifs, err := db.PendingNotificationCount(ctx)
+	get(err)
+	report.PendingNotifs = notifs
+	events, err := db.CountResetEvents(ctx)
+	get(err)
+	report.ConfirmedResets = events
+	report.LastResetAt, err = db.LastConfirmedReset(ctx)
+	get(err)
+	report.LastSchedulerRun, err = db.LastSchedulerRun(ctx)
+	get(err)
+	report.NextCheckAt, err = db.NextPendingCheck(ctx)
+	get(err)
+	report.LastDeliveryAt, err = db.LastDeliveryAt(ctx)
+	get(err)
+	report.DBError = dbErr
+
+	health, _ := db.AllHealth(ctx)
+	for _, acct := range b.eng.Config().EnabledAccounts() {
+		h := health[model.AccountKey(acct.ProviderID, acct.ID)]
+		report.Accounts = append(report.Accounts, render.AccountHealth{
+			ProviderID:   acct.ProviderID,
+			ProviderName: b.providerName(acct.ProviderID),
+			AccountID:    acct.ID,
+			AccountName:  acct.Name,
+			Status:       h.Status,
+			LastError:    h.LastError,
+			LastOK:       h.LastSuccessAt,
+			Failures:     h.ConsecutiveFailures,
+		})
+	}
+	return render.Health(b.Env(now), report)
+}
+
+func (b *Bot) providerName(providerID string) string {
+	if p, ok := b.cfg.Provider(providerID); ok && p.Name != "" {
+		return p.Name
+	}
+	if a, ok := b.eng.Registry().Get(providerID); ok {
+		return a.Name()
+	}
+	return providerID
 }
 
 // refreshText performs a manual refresh under a per-account cooldown so the
-// command cannot hammer providers.
+// command cannot hammer providers. Results are rendered together, keeping
+// successful accounts visible when others fail.
 func (b *Bot) refreshText(ctx context.Context, args []string) string {
 	cooldown := 60 * time.Second
 	targets := b.eng.Config().EnabledAccounts()
@@ -340,35 +380,41 @@ func (b *Bot) refreshText(ctx context.Context, args []string) string {
 	if len(targets) == 0 {
 		return "🔍 No matching enabled account."
 	}
-	var bld strings.Builder
-	bld.WriteString("🔄 <b>Manual refresh</b>\n")
 	now := b.eng.Now()
+	results := make([]render.RefreshResult, 0, len(targets))
 	for _, a := range targets {
 		key := model.AccountKey(a.ProviderID, a.ID)
+		res := render.RefreshResult{
+			ProviderID:   a.ProviderID,
+			ProviderName: b.providerName(a.ProviderID),
+			AccountID:    a.ID,
+			AccountName:  a.Name,
+		}
 		b.mu.Lock()
 		last, seen := b.refreshInFlight[key]
 		if seen && now.Sub(last) < cooldown {
 			b.mu.Unlock()
-			bld.WriteString(fmt.Sprintf("\n⏳ %s / %s — cooled down (%s left)", render.Esc(a.ProviderID), render.Esc(a.Name), render.Countdown(cooldown-now.Sub(last))))
+			res.Cooldown = cooldown - now.Sub(last)
+			cached, _ := b.eng.DB().LatestSnapshot(ctx, a.ProviderID, a.ID)
+			res.Snapshot = cached
+			results = append(results, res)
 			continue
 		}
 		b.refreshInFlight[key] = now
 		b.mu.Unlock()
 
-		res := b.eng.RefreshAccount(ctx, a)
-		if res.Err != nil {
-			bld.WriteString(fmt.Sprintf("\n❗️ %s / %s — %s", render.Esc(a.ProviderID), render.Esc(a.Name), render.Esc(truncate(res.Err.Error(), 160))))
+		out := b.eng.RefreshAccount(ctx, a)
+		if out.Err != nil {
+			res.Err = truncate(out.Err.Error(), 160)
+			cached, _ := b.eng.DB().LatestSnapshot(ctx, a.ProviderID, a.ID)
+			res.Snapshot = cached
+			results = append(results, res)
 			continue
 		}
-		var parts []string
-		for _, q := range res.Snapshot.Quotas {
-			if q.RemainingPercent != nil {
-				parts = append(parts, fmt.Sprintf("%s %.0f%%", render.Esc(q.Name), *q.RemainingPercent))
-			}
-		}
-		bld.WriteString(fmt.Sprintf("\n✅ %s / %s — %s", render.Esc(a.ProviderID), render.Esc(a.Name), strings.Join(parts, ", ")))
+		res.Snapshot = out.Snapshot
+		results = append(results, res)
 	}
-	return bld.String()
+	return render.Refresh(b.Env(b.eng.Now()), results)
 }
 
 func sleep(ctx context.Context, d time.Duration) bool {

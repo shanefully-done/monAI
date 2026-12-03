@@ -7,10 +7,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"monAI/internal/config"
 	"monAI/internal/telegram"
 )
 
@@ -203,5 +205,60 @@ func TestSetMyCommandsValidation(t *testing.T) {
 				t.Fatal("expected validation error")
 			}
 		})
+	}
+}
+
+// TestRefreshReportsPartialFailure keeps successful accounts visible when a
+// sibling account fails, and never labels the failed one a success.
+func TestRefreshReportsPartialFailure(t *testing.T) {
+	e := newEnv(t, 111, 222)
+	// Second account whose credentials are accepted but whose fetch fails.
+	e.cfg.Providers[0].Accounts = append(e.cfg.Providers[0].Accounts, config.AccountConfig{
+		ProviderID: "fake", ID: "work", Name: "Work", Enabled: true,
+		Credentials: map[string]string{"token": "t2"},
+	})
+	out := e.bot.HandleCommand(context.Background(), "/refresh")
+	if !strings.Contains(out, "1/2 accounts updated") {
+		t.Fatalf("wrong headline:\n%s", out)
+	}
+	if !strings.Contains(out, "Personal") || !strings.Contains(out, "70%") {
+		t.Fatalf("successful account missing values:\n%s", out)
+	}
+	if !strings.Contains(out, "Work") || !strings.Contains(out, "&lt;down&gt;") {
+		t.Fatalf("failed account hidden or unescaped:\n%s", out)
+	}
+	if strings.Contains(out, "<down>") {
+		t.Fatalf("error text not escaped:\n%s", out)
+	}
+	if !strings.Contains(out, "no cached data") {
+		t.Fatalf("failed account must state its cache state:\n%s", out)
+	}
+	if strings.Count(out, "✅ <b>Personal</b>") != 1 {
+		t.Fatalf("account rendering duplicated:\n%s", out)
+	}
+
+	out = e.bot.HandleCommand(context.Background(), "/refresh")
+	if !strings.Contains(out, "cooldown") {
+		t.Fatalf("cooldown not applied:\n%s", out)
+	}
+}
+
+// TestHelpDescribesProvidersAndCommands checks the /help layout.
+func TestHelpDescribesProvidersAndCommands(t *testing.T) {
+	e := newEnv(t, 111, 222)
+	out := e.bot.HandleCommand(context.Background(), "/help")
+	for _, want := range []string{"monAI", "/status", "[provider] [account]", "Providers", "Fake Provider"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("help missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestStatusRendersProgressBars ensures the visual quota indicator is present.
+func TestStatusRendersProgressBars(t *testing.T) {
+	e := newEnv(t, 111, 222)
+	out := e.bot.HandleCommand(context.Background(), "/status")
+	if !strings.Contains(out, "█") || !strings.Contains(out, "░") {
+		t.Fatalf("no progress bar:\n%s", out)
 	}
 }

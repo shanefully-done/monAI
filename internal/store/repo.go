@@ -516,6 +516,96 @@ func (d *DB) CountResetEvents(ctx context.Context) (int, error) {
 	return n, err
 }
 
+// ResetEvent is one confirmed reset from the reset_events history.
+type ResetEvent struct {
+	ProviderID string
+	AccountID  string
+	QuotaID    string
+	QuotaName  string
+	ResetAt    time.Time
+	DetectedAt time.Time
+}
+
+// RecentResets returns confirmed resets, newest detection first. The history is
+// append-only and deduplicated on the provider reset instant, which is what
+// makes it usable for later usage analysis.
+func (d *DB) RecentResets(ctx context.Context, limit int) ([]ResetEvent, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
+	rows, err := d.sql.QueryContext(ctx, `
+		SELECT provider_id, account_id, quota_id, quota_name, reset_at, detected_at
+		FROM reset_events ORDER BY detected_at DESC, id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ResetEvent
+	for rows.Next() {
+		var e ResetEvent
+		var resetAt, detectedAt int64
+		if err := rows.Scan(&e.ProviderID, &e.AccountID, &e.QuotaID, &e.QuotaName,
+			&resetAt, &detectedAt); err != nil {
+			return nil, err
+		}
+		e.ResetAt = time.Unix(resetAt, 0).UTC()
+		e.DetectedAt = time.Unix(detectedAt, 0).UTC()
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// LastConfirmedReset returns when a reset was most recently detected, or nil.
+func (d *DB) LastConfirmedReset(ctx context.Context) (*time.Time, error) {
+	var v sql.NullInt64
+	if err := d.sql.QueryRowContext(ctx,
+		`SELECT MAX(detected_at) FROM reset_events`).Scan(&v); err != nil {
+		return nil, err
+	}
+	return timePtr(v), nil
+}
+
+// NextPendingCheck returns the earliest pending check instant, or nil.
+func (d *DB) NextPendingCheck(ctx context.Context) (*time.Time, error) {
+	v, err := d.NextPendingSchedule(ctx)
+	if err != nil || v == 0 {
+		return nil, err
+	}
+	t := time.Unix(v, 0).UTC()
+	return &t, nil
+}
+
+// LastDeliveryAt returns when a notification was last confirmed delivered.
+func (d *DB) LastDeliveryAt(ctx context.Context) (*time.Time, error) {
+	var v sql.NullInt64
+	if err := d.sql.QueryRowContext(ctx,
+		`SELECT MAX(delivered_at) FROM notifications WHERE delivered_at IS NOT NULL`).Scan(&v); err != nil {
+		return nil, err
+	}
+	return timePtr(v), nil
+}
+
+// LastSchedulerRun returns when the scheduler last executed, or nil.
+func (d *DB) LastSchedulerRun(ctx context.Context) (*time.Time, error) {
+	raw, ok, err := d.GetState(ctx, stateSchedulerRun)
+	if err != nil || !ok {
+		return nil, err
+	}
+	var secs int64
+	if _, err := fmt.Sscanf(raw, "%d", &secs); err != nil || secs <= 0 {
+		return nil, nil
+	}
+	t := time.Unix(secs, 0).UTC()
+	return &t, nil
+}
+
+// SetSchedulerRun records a scheduler execution.
+func (d *DB) SetSchedulerRun(ctx context.Context, t time.Time) error {
+	return d.SetState(ctx, stateSchedulerRun, fmt.Sprintf("%d", t.Unix()))
+}
+
+const stateSchedulerRun = "scheduler:last_run"
+
 // --- notifications ---
 
 // EnqueueNotification inserts a pending notification. It returns false when an

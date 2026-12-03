@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -140,3 +141,155 @@ func contains(s, sub string) bool {
 }
 
 var _ = slog.New
+
+// captureServer records delivered message texts.
+func captureServer(t *testing.T) (*httptest.Server, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var texts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Text string `json:"text"`
+		}
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &payload)
+		mu.Lock()
+		texts = append(texts, payload.Text)
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":1}}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]string, len(texts))
+		copy(out, texts)
+		return out
+	}
+}
+
+// TestSimultaneousResetsGroupIntoOneMessage keeps one account's concurrent
+// window resets in a single notification while rows stay individually tracked.
+func TestSimultaneousResetsGroupIntoOneMessage(t *testing.T) {
+	h := newHarness(t, 1)
+	acct := h.cfg.EnabledAccounts()[0]
+	five := h.now.Add(time.Hour)
+	weekly := h.now.Add(24 * time.Hour)
+	h.setReply(func(int) (*model.Snapshot, error) {
+		return multiWindowSnapshot("acct1", 2, 3, five, weekly, h.now), nil
+	})
+	h.eng.RefreshAccount(context.Background(), acct)
+	h.advance(2 * time.Hour)
+	h.setReply(func(int) (*model.Snapshot, error) {
+		return multiWindowSnapshot("acct1", 100, 100, five.Add(5*time.Hour), weekly.Add(7*24*time.Hour), h.now), nil
+	})
+	h.eng.RefreshAccount(context.Background(), acct)
+
+	if n := h.enqueueCount(t, "reset"); n != 3 {
+		t.Fatalf("want 3 pending reset rows, got %d", n)
+	}
+	srv, texts := captureServer(t)
+	notifier := engine.NewNotifier(h.eng, telegram.New("t", srv.URL, 5*time.Second), []int64{1})
+	delivered, err := notifier.RunDue(context.Background())
+	if err != nil || delivered != 1 {
+		t.Fatalf("want one grouped message, delivered=%d err=%v", delivered, err)
+	}
+	got := texts()
+	if len(got) != 1 {
+		t.Fatalf("want 1 message, got %d: %v", len(got), got)
+	}
+	if strings.Count(got[0], "✅") != 3 {
+		t.Fatalf("all three resets should be listed:\n%s", got[0])
+	}
+	if n := h.enqueueCount(t, "reset"); n != 0 {
+		t.Fatalf("grouped rows not marked delivered: %d", n)
+	}
+}
+
+// TestDuplicateResetRowsDeliverOnce proves a repeated reset event cannot send a
+// second message.
+func TestDuplicateResetRowsDeliverOnce(t *testing.T) {
+	h := newHarness(t, 1)
+	acct := h.cfg.EnabledAccounts()[0]
+	reset1 := h.now.Add(2 * time.Hour)
+	h.setReply(func(int) (*model.Snapshot, error) { return snapshot("acct1", "five_hour", 5, reset1, h.now), nil })
+	h.eng.RefreshAccount(context.Background(), acct)
+	h.advance(3 * time.Hour)
+	reset2 := h.now.Add(5 * time.Hour)
+	h.setReply(func(int) (*model.Snapshot, error) { return snapshot("acct1", "five_hour", 100, reset2, h.now), nil })
+	for range 4 {
+		h.eng.RefreshAccount(context.Background(), acct)
+	}
+	if n := h.enqueueCount(t, "reset"); n != 1 {
+		t.Fatalf("duplicate reset notifications queued: %d", n)
+	}
+	srv, texts := captureServer(t)
+	notifier := engine.NewNotifier(h.eng, telegram.New("t", srv.URL, 5*time.Second), []int64{1})
+	if _, err := notifier.RunDue(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(time.Hour)
+	if delivered, err := notifier.RunDue(context.Background()); err != nil || delivered != 0 {
+		t.Fatalf("post-delivery pass redelivered: %d %v", delivered, err)
+	}
+	if got := texts(); len(got) != 1 {
+		t.Fatalf("want exactly 1 message, got %d", len(got))
+	}
+}
+
+// TestLowQuotaNotificationIsDeduplicated covers repeated observations inside
+// the same low band and a reset allowing a fresh alert.
+func TestLowQuotaNotificationIsDeduplicated(t *testing.T) {
+	h := newHarness(t, 1)
+	acct := h.cfg.EnabledAccounts()[0]
+	reset := h.now.Add(2 * time.Hour)
+	set := func(remaining float64) {
+		h.setReply(func(int) (*model.Snapshot, error) {
+			return snapshot("acct1", "five_hour", remaining, reset, h.now), nil
+		})
+		h.eng.RefreshAccount(context.Background(), acct)
+		h.advance(time.Minute)
+	}
+	set(50) // baseline
+	set(12) // first low
+	set(9)  // still low: quiet
+	set(7)  // still low: quiet
+	if n := h.enqueueCount(t, "low_quota"); n != 1 {
+		t.Fatalf("want exactly one low-quota alert, got %d", n)
+	}
+	set(0) // exhausted
+	if n := h.enqueueCount(t, "exhausted"); n != 1 {
+		t.Fatalf("want one exhausted alert, got %d", n)
+	}
+}
+
+// TestPerTypeLowThresholds verifies a per-type override changes the alert point
+// without touching other window types.
+func TestPerTypeLowThresholds(t *testing.T) {
+	h := newHarness(t, 1)
+	h.cfg.Alerts.LowQuotaTypeThresholds = map[string]float64{"weekly": 50}
+	acct := h.cfg.EnabledAccounts()[0]
+	five := h.now.Add(time.Hour)
+	weekly := h.now.Add(24 * time.Hour)
+	refresh := func(fivePct, weeklyPct float64) {
+		h.setReply(func(int) (*model.Snapshot, error) {
+			return multiWindowSnapshot("acct1", fivePct, weeklyPct, five, weekly, h.now), nil
+		})
+		if res := h.eng.RefreshAccount(context.Background(), acct); res.Err != nil {
+			t.Fatal(res.Err)
+		}
+		h.advance(time.Minute)
+	}
+	refresh(40, 60) // baseline: nothing below its threshold
+	refresh(40, 45) // weekly crosses the 50% override, five (40%) is above 15%
+
+	var alerts []string
+	for _, n := range h.pendingNotifications(t) {
+		if n.Kind == "low_quota" {
+			alerts = append(alerts, n.QuotaID)
+		}
+	}
+	if len(alerts) != 1 || alerts[0] != "weekly" {
+		t.Fatalf("override should alert only the weekly window, got %v", alerts)
+	}
+}

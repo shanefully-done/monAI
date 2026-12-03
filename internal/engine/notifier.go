@@ -15,6 +15,11 @@ import (
 // Notifier drains the persistent notification queue. Delivery is marked only
 // after Telegram confirms it, so a crash or outage leaves the row pending for
 // the next attempt.
+//
+// Notifications stay one row per confirmed event; grouping happens at delivery
+// time. Several quota resets confirmed for the same account in one pass leave
+// one row each but produce a single message, which is both quieter and immune
+// to partial-send duplication.
 type Notifier struct {
 	e     *Engine
 	bot   *telegram.Client
@@ -31,6 +36,12 @@ func (n *Notifier) Pending(ctx context.Context) (int, error) {
 	return n.e.db.PendingNotificationCount(ctx)
 }
 
+// batch is one outbound message: either a single notification or a group of
+// reset notifications for the same account.
+type batch struct {
+	notifs []store.Notification
+}
+
 // RunDue delivers every notification whose retry time has arrived. It returns
 // the number of successfully delivered messages.
 func (n *Notifier) RunDue(ctx context.Context) (int, error) {
@@ -42,24 +53,48 @@ func (n *Notifier) RunDue(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	batches := groupNotifications(due)
 	delivered := 0
-	for _, notif := range due {
-		msg, err := n.render(ctx, notif)
+	for _, b := range batches {
+		msg, err := n.render(ctx, b)
 		if err != nil {
 			// A rendering failure is permanent; record it and stop retrying
 			// forever by scheduling far in the future.
-			_ = n.e.db.MarkNotificationFailed(ctx, notif.ID, now.Add(24*time.Hour).Unix(), err.Error())
-			n.e.log.Error("notification render failed", "id", notif.ID, "kind", notif.Kind, "err", err)
+			for _, notif := range b.notifs {
+				_ = n.e.db.MarkNotificationFailed(ctx, notif.ID, now.Add(24*time.Hour).Unix(), err.Error())
+				n.e.log.Error("notification render failed", "id", notif.ID, "kind", notif.Kind, "err", err)
+			}
 			continue
 		}
-		if ok := n.deliver(ctx, notif, msg); ok {
+		if ok := n.deliver(ctx, b, msg); ok {
 			delivered++
 		}
 	}
 	return delivered, nil
 }
 
-func (n *Notifier) deliver(ctx context.Context, notif store.Notification, msg string) bool {
+// groupNotifications collects reset rows per account (preserving queue order)
+// and leaves every other kind as its own batch.
+func groupNotifications(due []store.Notification) []batch {
+	var out []batch
+	index := map[string]int{}
+	for _, notif := range due {
+		if notif.Kind != "reset" {
+			out = append(out, batch{notifs: []store.Notification{notif}})
+			continue
+		}
+		key := model.AccountKey(notif.ProviderID, notif.AccountID)
+		if i, ok := index[key]; ok {
+			out[i].notifs = append(out[i].notifs, notif)
+			continue
+		}
+		index[key] = len(out)
+		out = append(out, batch{notifs: []store.Notification{notif}})
+	}
+	return out
+}
+
+func (n *Notifier) deliver(ctx context.Context, b batch, msg string) bool {
 	chunks := render.Chunks(msg)
 	var lastErr error
 	for _, chat := range n.chats {
@@ -77,71 +112,115 @@ func (n *Notifier) deliver(ctx context.Context, notif store.Notification, msg st
 		}
 	}
 	if lastErr != nil {
-		attempts := notif.Attempts + 1
-		next := n.e.Now().Add(n.e.Backoff(attempts))
-		_ = n.e.db.MarkNotificationFailed(ctx, notif.ID, next.Unix(), truncate(telegramSafe(lastErr), 200))
-		n.e.log.Warn("notification delivery failed", "id", notif.ID, "kind", notif.Kind, "attempts", attempts, "err", lastErr)
+		for _, notif := range b.notifs {
+			attempts := notif.Attempts + 1
+			next := n.e.Now().Add(n.e.Backoff(attempts))
+			_ = n.e.db.MarkNotificationFailed(ctx, notif.ID, next.Unix(), truncate(telegramSafe(lastErr), 200))
+			n.e.log.Warn("notification delivery failed", "id", notif.ID, "kind", notif.Kind, "attempts", attempts, "err", lastErr)
+		}
 		return false
 	}
-	if err := n.e.db.MarkNotificationDelivered(ctx, notif.ID); err != nil {
-		n.e.log.Error("mark notification delivered failed", "id", notif.ID, "err", err)
-		return false
+	ok := true
+	for _, notif := range b.notifs {
+		if err := n.e.db.MarkNotificationDelivered(ctx, notif.ID); err != nil {
+			n.e.log.Error("mark notification delivered failed", "id", notif.ID, "err", err)
+			ok = false
+			continue
+		}
+		n.e.log.Info("notification delivered", "id", notif.ID, "kind", notif.Kind,
+			"provider", notif.ProviderID, "account", notif.AccountID)
 	}
-	n.e.log.Info("notification delivered", "id", notif.ID, "kind", notif.Kind, "provider", notif.ProviderID, "account", notif.AccountID)
-	return true
+	return ok
 }
 
-// render builds the message for one notification, always scoped to the single
-// affected account.
-func (n *Notifier) render(ctx context.Context, notif store.Notification) (string, error) {
+// Env builds the presentation context shared by every message.
+func (n *Notifier) Env() render.Env {
+	cfg := n.e.cfg
+	return render.Env{
+		Now:        n.e.Now(),
+		Loc:        cfg.DisplayTimezone,
+		StaleAfter: time.Duration(cfg.Sched.StaleAfterSeconds) * time.Second,
+		Low:        cfg.Alerts.LowQuotaThreshold,
+		LowByType:  cfg.Alerts.LowQuotaTypeThresholds,
+	}
+}
+
+// render builds the message for one batch, always scoped to a single account.
+func (n *Notifier) render(ctx context.Context, b batch) (string, error) {
 	now := n.e.Now()
-	snap, err := n.e.db.LatestSnapshot(ctx, notif.ProviderID, notif.AccountID)
+	first := b.notifs[0]
+	snap, err := n.e.db.LatestSnapshot(ctx, first.ProviderID, first.AccountID)
 	if err != nil {
 		return "", fmt.Errorf("load snapshot: %w", err)
 	}
 	if snap == nil {
 		// Failure notifications can precede any successful fetch; render from
 		// configuration so an outage is still reported.
-		if notif.Kind != "provider_error" && notif.Kind != "provider_recovered" {
-			return "", fmt.Errorf("no snapshot for %s/%s", notif.ProviderID, notif.AccountID)
+		if first.Kind != "provider_error" && first.Kind != "provider_recovered" {
+			return "", fmt.Errorf("no snapshot for %s/%s", first.ProviderID, first.AccountID)
 		}
 		snap = &model.Snapshot{
-			ProviderID: notif.ProviderID, AccountID: notif.AccountID,
-			ProviderName: n.providerName(notif.ProviderID),
-			AccountName:  n.accountName(notif.ProviderID, notif.AccountID),
+			ProviderID: first.ProviderID, AccountID: first.AccountID,
+			ProviderName: n.providerName(first.ProviderID),
+			AccountName:  n.accountName(first.ProviderID, first.AccountID),
 		}
 	}
-	staleAfter := time.Duration(n.e.cfg.Sched.StaleAfterSeconds) * time.Second
-	stale := now.Sub(snap.FetchedAt) > staleAfter
+	env := n.Env()
+	env.Now = now
 
-	switch notif.Kind {
+	switch first.Kind {
 	case "reset":
-		var payload struct {
-			QuotaName string `json:"quota_name"`
+		items := make([]render.ResetItem, 0, len(b.notifs))
+		for _, notif := range b.notifs {
+			var payload struct {
+				QuotaName string `json:"quota_name"`
+			}
+			_ = json.Unmarshal([]byte(notif.Payload), &payload)
+			name := payload.QuotaName
+			if name == "" {
+				name = notif.QuotaID
+			}
+			items = append(items, render.ResetItem{QuotaID: notif.QuotaID, Name: name})
 		}
-		_ = json.Unmarshal([]byte(notif.Payload), &payload)
-		name := payload.QuotaName
-		if name == "" {
-			name = notif.QuotaID
-		}
-		return render.ResetMessage(snap, name, stale, now), nil
+		return render.Reset(env, snap, items), nil
 	case "low_quota", "exhausted":
-		q := findQuota(snap, notif.QuotaID)
-		return render.AlertMessage(notif.Kind, snap, q, "", now), nil
+		q := findQuota(snap, first.QuotaID)
+		return render.Alert(env, first.Kind, snap, q, alertDetail(first, q)), nil
 	case "provider_error", "provider_recovered":
 		var payload struct {
 			Error         string `json:"error"`
 			PreviousError string `json:"previous_error"`
 		}
-		_ = json.Unmarshal([]byte(notif.Payload), &payload)
+		_ = json.Unmarshal([]byte(first.Payload), &payload)
 		detail := payload.Error
-		if notif.Kind == "provider_recovered" {
+		if first.Kind == "provider_recovered" {
 			detail = ""
 		}
-		return render.AlertMessage(notif.Kind, snap, nil, detail, now), nil
+		return render.Alert(env, first.Kind, snap, nil, detail), nil
 	default:
-		return "", fmt.Errorf("unknown notification kind %q", notif.Kind)
+		return "", fmt.Errorf("unknown notification kind %q", first.Kind)
 	}
+}
+
+// alertDetail adds the low-quota threshold context when the payload carries it.
+func alertDetail(notif store.Notification, q *model.Quota) string {
+	if q == nil || notif.Kind != "low_quota" {
+		return ""
+	}
+	var payload struct {
+		Threshold float64 `json:"threshold"`
+	}
+	if err := json.Unmarshal([]byte(notif.Payload), &payload); err != nil || payload.Threshold <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("below the %s%% threshold", trimFloat(payload.Threshold))
+}
+
+func trimFloat(v float64) string {
+	if v == float64(int64(v)) {
+		return fmt.Sprintf("%d", int64(v))
+	}
+	return fmt.Sprintf("%.1f", v)
 }
 
 // providerName resolves a display name from config, then the adapter registry.
@@ -192,5 +271,5 @@ func truncate(s string, n int) string {
 // RenderForTest exposes the renderer to external tests without widening the
 // production API surface.
 func RenderForTest(n *Notifier, ctx context.Context, notif store.Notification) (string, error) {
-	return n.render(ctx, notif)
+	return n.render(ctx, batch{notifs: []store.Notification{notif}})
 }
