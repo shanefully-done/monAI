@@ -56,8 +56,9 @@ type Adapter struct{}
 // New returns the adapter.
 func New() provider.Adapter { return Adapter{} }
 
-func (Adapter) ID() string                    { return providerID }
-func (Adapter) Name() string                  { return providerName }
+func (Adapter) ID() string   { return providerID }
+func (Adapter) Name() string { return providerName }
+
 // RequiredCredentials lists the canonical credential key only; the adapter
 // also accepts the documented token alias, which ValidateAccount handles.
 func (Adapter) RequiredCredentials() []string { return []string{"api_key"} }
