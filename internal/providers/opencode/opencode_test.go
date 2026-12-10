@@ -98,6 +98,36 @@ func TestFetchMalformed(t *testing.T) {
 	}
 }
 
+func TestValidateAccount(t *testing.T) {
+	cases := []struct {
+		name    string
+		creds   map[string]string
+		wantErr string
+	}{
+		{"api_key only", map[string]string{"api_key": "oc_sk_key"}, ""},
+		{"token only", map[string]string{"token": "oc_sk_token"}, ""},
+		{
+			"both empty",
+			map[string]string{"api_key": "  ", "token": ""},
+			"provider opencode account Main: missing credentials: OPENCODE_MAIN_API_KEY or OPENCODE_MAIN_TOKEN",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := Adapter{}.ValidateAccount(provider.Account{AccountID: "Main", Credentials: tc.creds})
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || err.Error() != tc.wantErr {
+				t.Fatalf("want %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
 func TestFetchEmptyUsage(t *testing.T) {
 	snap, err := fetch(t, `{"usage":{}}`, http.StatusOK)
 	if err != nil {

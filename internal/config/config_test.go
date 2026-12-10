@@ -103,25 +103,37 @@ func TestBareKeyMapsToDefaultAccount(t *testing.T) {
 }
 
 func TestValidationFailures(t *testing.T) {
-	cases := map[string]func(map[string]string){
-		"short api key":                     func(e map[string]string) { e["API_KEY"] = "short" },
-		"no providers":                      func(e map[string]string) { e["ZAI_ENABLED"] = "false"; e["OPENCODE_ENABLED"] = "false" },
-		"provider enabled with no accounts": func(e map[string]string) { delete(e, "ZAI_PERSONAL_TOKEN"); e["ZAI_ACCOUNTS"] = "" },
-		"telegram no token":                 func(e map[string]string) { delete(e, "TELEGRAM_BOT_TOKEN") },
-		"telegram no allowlist": func(e map[string]string) {
+	cases := []struct {
+		name   string
+		mutate func(map[string]string)
+	}{
+		{"short api key", func(e map[string]string) { e["API_KEY"] = "short" }},
+		{"no providers", func(e map[string]string) { e["ZAI_ENABLED"] = "false"; e["OPENCODE_ENABLED"] = "false" }},
+		{"provider enabled with no accounts", func(e map[string]string) { delete(e, "ZAI_PERSONAL_TOKEN"); e["ZAI_ACCOUNTS"] = "" }},
+		{"telegram no token", func(e map[string]string) { delete(e, "TELEGRAM_BOT_TOKEN") }},
+		{"telegram user ids only", func(e map[string]string) {
+			// User IDs gate commands; proactive notifications need chats.
 			delete(e, "TELEGRAM_ALLOWED_CHAT_IDS")
-			delete(e, "TELEGRAM_ALLOWED_USER_IDS")
-		},
-		"bad threshold":      func(e map[string]string) { e["ALERT_LOW_QUOTA_THRESHOLD"] = "0" },
-		"bad retry":          func(e map[string]string) { e["RETRY_INITIAL_SECONDS"] = "0" },
-		"aggressive polling": func(e map[string]string) { e["ACCOUNT_REFRESH_SECONDS"] = "5" },
-		"unknown timezone":   func(e map[string]string) { e["TIMEZONE"] = "Mars/Olympus" },
+		}},
+		{"bad threshold", func(e map[string]string) { e["ALERT_LOW_QUOTA_THRESHOLD"] = "0" }},
+		{"nan threshold", func(e map[string]string) { e["ALERT_LOW_QUOTA_THRESHOLD"] = "NaN" }},
+		{"infinite threshold", func(e map[string]string) { e["ALERT_LOW_QUOTA_THRESHOLD"] = "Inf" }},
+		{"bad bool", func(e map[string]string) { e["ALERT_EXHAUSTED"] = "maybe" }},
+		{"bad int", func(e map[string]string) { e["API_PORT"] = "eighty" }},
+		{"bad int list", func(e map[string]string) { e["TELEGRAM_ALLOWED_CHAT_IDS"] = "42,two" }},
+		{"unknown threshold type", func(e map[string]string) { e["ALERT_LOW_QUOTA_THRESHOLDS"] = "bogus=10" }},
+		{"out of range threshold type", func(e map[string]string) { e["ALERT_LOW_QUOTA_THRESHOLDS"] = "weekly=0" }},
+		{"nan threshold type", func(e map[string]string) { e["ALERT_LOW_QUOTA_THRESHOLDS"] = "weekly=NaN" }},
+		{"bad trusted proxy", func(e map[string]string) { e["API_TRUSTED_PROXIES"] = "10.0.0.0/33" }},
+		{"bad retry", func(e map[string]string) { e["RETRY_INITIAL_SECONDS"] = "0" }},
+		{"aggressive polling", func(e map[string]string) { e["ACCOUNT_REFRESH_SECONDS"] = "5" }},
+		{"unknown timezone", func(e map[string]string) { e["TIMEZONE"] = "Mars/Olympus" }},
 	}
-	for name, mutate := range cases {
+	for _, tc := range cases {
 		env := baseEnv()
-		mutate(env)
+		tc.mutate(env)
 		if _, err := FromEnv(env); err == nil {
-			t.Fatalf("%s: expected validation error", name)
+			t.Fatalf("%s: expected validation error", tc.name)
 		}
 	}
 }
@@ -280,7 +292,7 @@ func TestTelegramDisplayTimeAndThresholds(t *testing.T) {
 		t.Fatalf("default display timezone = %q, want Asia/Seoul", got)
 	}
 	env["TELEGRAM_TIMEZONE"] = "Asia/Tokyo"
-	env["ALERT_LOW_QUOTA_THRESHOLDS"] = "weekly=25,rolling=10,bogus,monthly=0"
+	env["ALERT_LOW_QUOTA_THRESHOLDS"] = "weekly=25,rolling=10,monthly=50"
 	cfg, err = FromEnv(env)
 	if err != nil {
 		t.Fatal(err)
@@ -288,7 +300,7 @@ func TestTelegramDisplayTimeAndThresholds(t *testing.T) {
 	if got := cfg.DisplayTimezone.String(); got != "Asia/Tokyo" {
 		t.Fatalf("TELEGRAM_TIMEZONE ignored: %q", got)
 	}
-	want := map[string]float64{"weekly": 25, "rolling": 10}
+	want := map[string]float64{"weekly": 25, "rolling": 10, "monthly": 50}
 	if len(cfg.Alerts.LowQuotaTypeThresholds) != len(want) {
 		t.Fatalf("threshold overrides = %v, want %v", cfg.Alerts.LowQuotaTypeThresholds, want)
 	}
@@ -297,8 +309,53 @@ func TestTelegramDisplayTimeAndThresholds(t *testing.T) {
 			t.Fatalf("threshold overrides = %v, want %v", cfg.Alerts.LowQuotaTypeThresholds, want)
 		}
 	}
+	for _, bad := range []string{"bogus=10", "weekly=notanumber", "weekly=NaN", "weekly=101", "weekly=0", "weekly"} {
+		env["ALERT_LOW_QUOTA_THRESHOLDS"] = bad
+		if _, err := FromEnv(env); err == nil {
+			t.Fatalf("expected an error for threshold override %q", bad)
+		}
+	}
+	env["ALERT_LOW_QUOTA_THRESHOLDS"] = ""
 	env["TELEGRAM_TIMEZONE"] = "Mars/Olympus"
 	if _, err := FromEnv(env); err == nil {
 		t.Fatal("expected an error for an unknown display timezone")
+	}
+}
+
+func TestAllowRefreshCredential(t *testing.T) {
+	env := map[string]string{
+		"API_KEY": "0123456789abcdef0123",
+	}
+	env["CLAUDE_ENABLED"] = "true"
+	env["CLAUDE_PERSONAL_ACCESS_TOKEN"] = "tok"
+	env["CLAUDE_PERSONAL_ALLOW_REFRESH"] = "true"
+	cfg, err := FromEnv(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claude, _ := cfg.Provider("claude")
+	if got := claude.Accounts[0].Credentials["allow_refresh"]; got != "true" {
+		t.Fatalf("allow_refresh credential = %q, want true", got)
+	}
+}
+
+func TestTrustedProxies(t *testing.T) {
+	env := baseEnv()
+	env["API_TRUSTED_PROXIES"] = "10.0.0.0/8, 192.168.0.0/16"
+	cfg, err := FromEnv(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.API.TrustedProxies; len(got) != 2 || got[0] != "10.0.0.0/8" || got[1] != "192.168.0.0/16" {
+		t.Fatalf("trusted proxies = %v", got)
+	}
+
+	delete(env, "API_TRUSTED_PROXIES")
+	cfg, err = FromEnv(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.API.TrustedProxies != nil {
+		t.Fatalf("empty API_TRUSTED_PROXIES = %v, want nil", cfg.API.TrustedProxies)
 	}
 }

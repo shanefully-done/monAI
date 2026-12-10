@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -203,6 +204,75 @@ func TestFetchPrefersLimits(t *testing.T) {
 	}
 }
 
+func TestFetchInfoOnlyLimitKeepsWindowData(t *testing.T) {
+	body := `{
+	  "five_hour":{"utilization":42.0,"resets_at":"2026-07-21T14:10:00+00:00"},
+	  "limits":[{"kind":"session","is_active":true}]
+	}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	req := newReq(t, srv.Client(), nil)
+	req.Account.BaseURL = srv.URL
+	snap, err := New().Fetch(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if len(snap.Quotas) != 1 {
+		t.Fatalf("quotas = %v, want 1", quotaIDs(snap))
+	}
+	fh := quotaByID(t, snap, "five_hour")
+	assertPct(t, fh.RemainingPercent, 58)
+	assertTime(t, fh.ResetsAt, "2026-07-21T14:10:00+00:00")
+	if fh.Status != model.StatusAvailable {
+		t.Fatalf("status = %q, want available", fh.Status)
+	}
+	if fh.Unit != model.UnitPercentage {
+		t.Fatalf("unit = %q", fh.Unit)
+	}
+	if fh.Metadata["is_active"] != true {
+		t.Fatalf("is_active metadata = %v", fh.Metadata["is_active"])
+	}
+}
+
+func TestFetchScopedLimitIDsAreUnique(t *testing.T) {
+	body := `{
+	  "limits":[
+	    {"kind":"weekly_scoped","percent":2,"scope":{"model":{"display_name":"Fable 3"}}},
+	    {"kind":"weekly_scoped","percent":4,"scope":{"model":{"display_name":"Fable-3"}}}
+	  ]
+	}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	req := newReq(t, srv.Client(), nil)
+	req.Account.BaseURL = srv.URL
+	snap, err := New().Fetch(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if len(snap.Quotas) != 2 {
+		t.Fatalf("quotas = %v, want 2", quotaIDs(snap))
+	}
+	seen := make(map[string]bool, 2)
+	for _, q := range snap.Quotas {
+		if !strings.HasPrefix(q.ID, "weekly_fable_3_") {
+			t.Fatalf("scoped id = %q", q.ID)
+		}
+		if seen[q.ID] {
+			t.Fatalf("duplicate scoped id %q", q.ID)
+		}
+		seen[q.ID] = true
+		if q.RemainingPercent == nil {
+			t.Fatalf("scoped %q lost its percentage", q.ID)
+		}
+	}
+}
+
 func TestFetchExtraUsageAndSpend(t *testing.T) {
 	body := `{
 	  "five_hour":null,"seven_day":null,
@@ -376,6 +446,38 @@ func TestFetchRefreshesExpiredToken(t *testing.T) {
 	}
 	if saved["access_token"] != "fresh_token_999" || saved["refresh_token"] != "new_refresh" {
 		t.Fatalf("saved creds = %v", saved)
+	}
+	assertPct(t, quotaByID(t, snap, "five_hour").RemainingPercent, 90)
+}
+
+func TestFetchRefreshSaveFailureIsNonFatal(t *testing.T) {
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	mux.HandleFunc(usagePath, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer fresh_token_999" {
+			_, _ = w.Write([]byte(`{"five_hour":{"utilization":10,"resets_at":"2026-07-21T14:10:00+00:00"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	mux.HandleFunc(tokenPath, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"access_token":"fresh_token_999","refresh_token":"new_refresh"}`))
+	})
+
+	req := newReq(t, srv.Client(), map[string]string{
+		"access_token":  "stale_token_111",
+		"refresh_token": "refresh_xyz",
+		"auth_base_url": srv.URL,
+	})
+	req.Account.BaseURL = srv.URL
+	req.SaveCredentials = func(fields map[string]string) error {
+		return errors.New("disk full")
+	}
+	req.AllowRefresh = true
+	snap, err := New().Fetch(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
 	}
 	assertPct(t, quotaByID(t, snap, "five_hour").RemainingPercent, 90)
 }

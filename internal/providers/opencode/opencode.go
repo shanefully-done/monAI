@@ -58,7 +58,20 @@ func New() provider.Adapter { return Adapter{} }
 
 func (Adapter) ID() string                    { return providerID }
 func (Adapter) Name() string                  { return providerName }
+// RequiredCredentials lists the canonical credential key only; the adapter
+// also accepts the documented token alias, which ValidateAccount handles.
 func (Adapter) RequiredCredentials() []string { return []string{"api_key"} }
+
+// ValidateAccount implements provider.AccountValidator. Either the canonical
+// api_key or the documented token alias satisfies the account.
+func (Adapter) ValidateAccount(a provider.Account) error {
+	if a.Credential("api_key") != "" || a.Credential("token") != "" {
+		return nil
+	}
+	acct := strings.ToUpper(a.AccountID)
+	return fmt.Errorf("provider %s account %s: missing credentials: OPENCODE_%s_API_KEY or OPENCODE_%s_TOKEN",
+		providerID, a.AccountID, acct, acct)
+}
 
 type window struct {
 	Status   string `json:"status"`

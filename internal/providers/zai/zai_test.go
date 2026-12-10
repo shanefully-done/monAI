@@ -135,6 +135,48 @@ func TestFetchAbsentNumbersStayUnknown(t *testing.T) {
 	}
 }
 
+// TestFetchDeduplicatesQuotaIDs proves repeated rows of the same kind stay
+// distinct: the first keeps its ID and later ones get _2, _3, … suffixes.
+func TestFetchDeduplicatesQuotaIDs(t *testing.T) {
+	body := `{"code":200,"data":{"limits":[
+	 {"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":1},
+	 {"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":2},
+	 {"type":"TIME_LIMIT","unit":5,"number":1,"usage":1000,"currentValue":21,"remaining":979,"percentage":2},
+	 {"type":"TIME_LIMIT","unit":5,"number":1,"usage":500,"currentValue":10,"remaining":490,"percentage":2},
+	 {"type":"MYSTERY_LIMIT"},
+	 {"type":"MYSTERY_LIMIT"}
+	]}}`
+	snap, err := fetch(t, body, http.StatusOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"five_hour", "five_hour_2",
+		"mcp", "mcp_2",
+		"unknown_mystery_limit", "unknown_mystery_limit_2",
+	}
+	if len(snap.Quotas) != len(want) {
+		t.Fatalf("want %d quotas, got %d", len(want), len(snap.Quotas))
+	}
+	seen := make(map[string]struct{}, len(snap.Quotas))
+	for i, q := range snap.Quotas {
+		if _, dup := seen[q.ID]; dup {
+			t.Fatalf("duplicate quota ID %q", q.ID)
+		}
+		seen[q.ID] = struct{}{}
+		if q.ID != want[i] {
+			t.Fatalf("quota %d ID = %q, want %q", i, q.ID, want[i])
+		}
+	}
+	// Names are preserved across the suffixing.
+	if snap.Quotas[1].Name != "5-hour quota" {
+		t.Fatalf("five_hour_2 name = %q", snap.Quotas[1].Name)
+	}
+	if snap.Quotas[3].Name != "MCP quota" {
+		t.Fatalf("mcp_2 name = %q", snap.Quotas[3].Name)
+	}
+}
+
 func TestFetchEmptyLimits(t *testing.T) {
 	snap, err := fetch(t, `{"code":200,"data":{"limits":[]}}`, http.StatusOK)
 	if err != nil {

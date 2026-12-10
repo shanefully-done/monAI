@@ -34,6 +34,13 @@ const (
 	windowFiveHour = int64(18000)
 	windowWeekly   = int64(604800)
 	windowMonthly  = int64(2592000)
+
+	// minPlausibleEpoch rejects reset_at values that are unset or in the
+	// distant past (e.g. 0).
+	minPlausibleEpoch = int64(1_600_000_000)
+	// maxResetAfterSeconds bounds reset_after_seconds to ten years so absurd
+	// values are ignored and the duration conversion stays safe.
+	maxResetAfterSeconds = int64(10 * 365 * 24 * 60 * 60)
 )
 
 // ErrAuth reports that the provider rejected the account credentials. Callers
@@ -303,7 +310,30 @@ func addWindow(snap *model.Snapshot, w *window, idPrefix string, meta map[string
 			}
 		}
 	}
-	snap.Quotas = append(snap.Quotas, buildQuota(w, secs, idPrefix+id, name, typ, snap.FetchedAt, meta))
+	snap.Quotas = append(snap.Quotas, buildQuota(w, secs, uniqueQuotaID(snap, idPrefix+id), name, typ, snap.FetchedAt, meta))
+}
+
+// uniqueQuotaID returns id, or the first free id_2, id_3, … when id is already
+// present in snap. Windows are appended primary-first, so suffixes stay stable
+// across fetches even when several windows share the same spec.
+func uniqueQuotaID(snap *model.Snapshot, id string) string {
+	used := func(candidate string) bool {
+		for i := range snap.Quotas {
+			if snap.Quotas[i].ID == candidate {
+				return true
+			}
+		}
+		return false
+	}
+	if !used(id) {
+		return id
+	}
+	for n := 2; ; n++ {
+		candidate := fmt.Sprintf("%s_%d", id, n)
+		if !used(candidate) {
+			return candidate
+		}
+	}
 }
 
 func buildQuota(w *window, secs int64, id, name, typ string, now time.Time, meta map[string]any) model.Quota {
@@ -334,10 +364,12 @@ func buildQuota(w *window, secs int64, id, name, typ string, now time.Time, meta
 	if w.ResetAfterSeconds != nil {
 		q.Metadata["reset_after_seconds"] = *w.ResetAfterSeconds
 	}
-	if w.ResetAt != nil {
+	if w.ResetAt != nil && *w.ResetAt >= minPlausibleEpoch {
 		t := time.Unix(*w.ResetAt, 0)
 		q.ResetsAt = &t
-	} else if w.ResetAfterSeconds != nil {
+	} else if w.ResetAfterSeconds != nil && *w.ResetAfterSeconds > 0 && *w.ResetAfterSeconds <= maxResetAfterSeconds {
+		// maxResetAfterSeconds keeps the nanosecond conversion far below
+		// time.Duration's range, so the multiplication cannot overflow.
 		t := now.Add(time.Duration(*w.ResetAfterSeconds) * time.Second)
 		q.ResetsAt = &t
 	}

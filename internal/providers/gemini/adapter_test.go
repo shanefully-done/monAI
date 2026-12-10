@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -241,7 +242,7 @@ func TestFetchRefreshesOn401(t *testing.T) {
 			if form.Get("grant_type") != "refresh_token" || form.Get("client_id") != "cid" || form.Get("client_secret") != "secret" || form.Get("refresh_token") != "rtok" {
 				t.Errorf("bad refresh form: %v", form)
 			}
-			io.WriteString(w, `{"access_token":"newtok","expires_in":3600}`)
+			io.WriteString(w, `{"access_token":"newtok","expires_in":3600,"refresh_token":"newrtok"}`)
 		case "/v1internal:retrieveUserQuota":
 			mu.Lock()
 			authCalls++
@@ -279,11 +280,75 @@ func TestFetchRefreshesOn401(t *testing.T) {
 	if saved["access_token"] != "newtok" {
 		t.Errorf("saved = %v", saved)
 	}
+	if saved["refresh_token"] != "newrtok" {
+		t.Errorf("saved refresh token = %q, want newrtok", saved["refresh_token"])
+	}
 	if authCalls != 2 {
 		t.Errorf("quota calls = %d, want 2", authCalls)
 	}
 	if len(snap.Quotas) != 1 {
 		t.Errorf("quotas = %d", len(snap.Quotas))
+	}
+}
+
+func TestFlexFloatRejectsNonFinite(t *testing.T) {
+	for _, raw := range []string{`"NaN"`, `"Infinity"`, `"-Infinity"`, `"Inf"`, `"nan"`} {
+		var f flexFloat
+		if err := f.UnmarshalJSON([]byte(raw)); err == nil {
+			t.Errorf("UnmarshalJSON(%s) = nil error, want error", raw)
+		}
+		if f.set {
+			t.Errorf("UnmarshalJSON(%s) left set=true", raw)
+		}
+	}
+}
+
+func TestFetchRejectsNonFiniteFraction(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"buckets":[{"modelId":"m","tokenType":"REQUESTS","remainingFraction":"NaN"}]}`)
+	}))
+	defer srv.Close()
+
+	_, err := New().Fetch(context.Background(), newReq(srv.URL, map[string]string{"access_token": "tok", "project": "p"}))
+	if err == nil {
+		t.Fatal("expected decode error")
+	}
+}
+
+func TestNormalizeBucketClampsFraction(t *testing.T) {
+	for _, tc := range []struct {
+		fraction float64
+		want     float64
+	}{
+		{1.05, 100},
+		{-0.01, 0},
+		{0.5, 50},
+	} {
+		q := normalizeBucket(bucket{ModelID: "m", TokenType: "REQUESTS", RemainingFraction: flexFloat{set: true, value: tc.fraction}})
+		if q.RemainingPercent == nil {
+			t.Fatalf("fraction %v: percent nil", tc.fraction)
+		}
+		if *q.RemainingPercent != tc.want {
+			t.Errorf("fraction %v: percent = %v, want %v", tc.fraction, *q.RemainingPercent, tc.want)
+		}
+	}
+}
+
+func TestNormalizeBucketIgnoresNonFinite(t *testing.T) {
+	q := normalizeBucket(bucket{
+		ModelID:           "m",
+		TokenType:         "REQUESTS",
+		RemainingFraction: flexFloat{set: true, value: math.NaN()},
+		RemainingAmount:   flexFloat{set: true, value: math.Inf(1)},
+	})
+	if q.RemainingPercent != nil {
+		t.Errorf("percent = %v, want nil", *q.RemainingPercent)
+	}
+	if q.Remaining != nil {
+		t.Errorf("remaining = %v, want nil", *q.Remaining)
+	}
+	if q.Total != nil {
+		t.Errorf("total = %v, want nil", *q.Total)
 	}
 }
 

@@ -86,6 +86,12 @@ type Adapter interface {
 	Fetch(ctx context.Context, req FetchRequest) (*model.Snapshot, error)
 }
 
+// AccountValidator optionally overrides the required-field check when an
+// adapter accepts alternative credential keys.
+type AccountValidator interface {
+	ValidateAccount(a Account) error
+}
+
 var slug = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
 // Registry holds the registered adapters.
@@ -150,6 +156,9 @@ func (r *Registry) IDs() []string {
 // ValidateCredentials reports missing required credential keys, using the
 // env-var style name so operators can fix their .env.
 func ValidateCredentials(a Adapter, acct Account) error {
+	if v, ok := a.(AccountValidator); ok {
+		return v.ValidateAccount(acct)
+	}
 	var missing []string
 	for _, field := range a.RequiredCredentials() {
 		if acct.Credential(field) == "" {

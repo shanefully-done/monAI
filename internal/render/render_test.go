@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"monAI/internal/model"
 )
@@ -419,6 +420,133 @@ func TestChunksDoesNotSplitInsideTags(t *testing.T) {
 		}
 		if strings.HasSuffix(c, "<") {
 			t.Fatalf("chunk ends inside a tag:\n%s", c)
+		}
+	}
+}
+
+// chunkBalanced reports whether every tag opened in c is also closed in c.
+func chunkBalanced(c string) bool {
+	var stack []string
+	scanTags(c, &stack)
+	return len(stack) == 0
+}
+
+func TestChunksLongLineInsideBoldStaysBalanced(t *testing.T) {
+	msg := "<b>" + strings.Repeat("x", MaxMessageLen+20) + "</b>"
+	chunks := Chunks(msg)
+	if len(chunks) < 2 {
+		t.Fatalf("expected splitting, got %d chunk(s)", len(chunks))
+	}
+	x := 0
+	for _, c := range chunks {
+		if len(c) > MaxMessageLen {
+			t.Fatalf("chunk too long: %d", len(c))
+		}
+		if !utf8.ValidString(c) {
+			t.Fatalf("chunk is not valid UTF-8: %q", c)
+		}
+		if !chunkBalanced(c) {
+			t.Fatalf("unbalanced tags in chunk: %q", c)
+		}
+		x += strings.Count(c, "x")
+	}
+	if x != MaxMessageLen+20 {
+		t.Fatalf("content lost while chunking: %d of %d bytes survived", x, MaxMessageLen+20)
+	}
+}
+
+func TestChunksReopensNestedTags(t *testing.T) {
+	msg := "<pre><code>" + strings.Repeat("y", 5000) + "</code></pre>"
+	chunks := Chunks(msg)
+	if len(chunks) < 2 {
+		t.Fatalf("expected splitting, got %d chunk(s)", len(chunks))
+	}
+	for _, c := range chunks {
+		if len(c) > MaxMessageLen {
+			t.Fatalf("chunk too long: %d", len(c))
+		}
+		if !chunkBalanced(c) {
+			t.Fatalf("unbalanced tags in chunk: %q", c)
+		}
+		if !strings.HasPrefix(c, "<pre><code>") || !strings.HasSuffix(c, "</code></pre>") {
+			t.Fatalf("nested tags not reopened/closed at chunk edges: %q", c)
+		}
+	}
+}
+
+func TestChunksAttributeTagStaysBalanced(t *testing.T) {
+	msg := `<a href="https://example.test/some/path">` + strings.Repeat("z", 5000) + "</a>"
+	chunks := Chunks(msg)
+	if len(chunks) < 2 {
+		t.Fatalf("expected splitting, got %d chunk(s)", len(chunks))
+	}
+	for _, c := range chunks {
+		if len(c) > MaxMessageLen {
+			t.Fatalf("chunk too long: %d", len(c))
+		}
+		if !chunkBalanced(c) {
+			t.Fatalf("unbalanced tags in chunk: %q", c)
+		}
+	}
+}
+
+func TestChunksKeepsRunesWhole(t *testing.T) {
+	// Hangul syllables are three bytes each, so a hard cut at MaxMessageLen
+	// will land inside a rune unless the splitter rounds it down.
+	msg := strings.Repeat("가", 2000)
+	chunks := Chunks(msg)
+	if len(chunks) < 2 {
+		t.Fatalf("expected splitting, got %d chunk(s)", len(chunks))
+	}
+	runes := 0
+	for _, c := range chunks {
+		if len(c) > MaxMessageLen {
+			t.Fatalf("chunk too long: %d", len(c))
+		}
+		if !utf8.ValidString(c) {
+			t.Fatalf("chunk cut mid-rune: %q", c)
+		}
+		runes += utf8.RuneCountInString(c)
+	}
+	if runes != 2000 {
+		t.Fatalf("content lost while chunking: %d of 2000 runes survived", runes)
+	}
+}
+
+func TestChunksNeverEmitsBlankChunks(t *testing.T) {
+	chunks := Chunks(strings.Repeat("\n", MaxMessageLen+1))
+	for _, c := range chunks {
+		if strings.TrimSpace(c) == "" {
+			t.Fatalf("blank chunk of %d bytes emitted", len(c))
+		}
+		if len(c) > MaxMessageLen {
+			t.Fatalf("chunk too long: %d", len(c))
+		}
+	}
+}
+
+// TestChunksMixedContentStaysBalanced property-checks the chunker: every chunk
+// of a message mixing many short balanced segments with one huge styled line
+// must be balanced and within Telegram's limit.
+func TestChunksMixedContentStaysBalanced(t *testing.T) {
+	var b strings.Builder
+	for range 400 {
+		b.WriteString("<b>word</b> ")
+	}
+	b.WriteString("\n<i>" + strings.Repeat("q", MaxMessageLen*2) + "</i>")
+	chunks := Chunks(b.String())
+	if len(chunks) < 2 {
+		t.Fatalf("expected splitting, got %d chunk(s)", len(chunks))
+	}
+	for _, c := range chunks {
+		if len(c) > MaxMessageLen {
+			t.Fatalf("chunk too long: %d", len(c))
+		}
+		if !utf8.ValidString(c) {
+			t.Fatalf("chunk is not valid UTF-8: %q", c)
+		}
+		if !chunkBalanced(c) {
+			t.Fatalf("unbalanced tags in chunk: %q", c)
 		}
 	}
 }

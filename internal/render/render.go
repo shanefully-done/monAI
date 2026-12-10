@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"monAI/internal/model"
 	"monAI/internal/provider"
@@ -893,51 +894,201 @@ func Help(intro string, cmds []Command, providers []ProviderRef) string {
 }
 
 // Chunks splits a message into pieces <= MaxMessageLen on line boundaries.
+//
+// Every chunk is valid UTF-8 and balanced Telegram HTML: tags left open at a
+// chunk boundary are closed at its end and reopened at the start of the next.
+// Lines are kept intact where they fit; only lines longer than the budget are
+// hard-split. Whitespace-only pieces are never emitted.
 func Chunks(msg string) []string {
 	if len(msg) <= MaxMessageLen {
 		return []string{msg}
 	}
+	c := &chunker{}
 	lines := strings.Split(msg, "\n")
-	var out []string
-	var cur strings.Builder
-	for _, line := range lines {
-		if cur.Len()+len(line)+1 > MaxMessageLen {
-			if cur.Len() > 0 {
-				out = append(out, strings.TrimRight(cur.String(), "\n"))
-				cur.Reset()
-			}
+	for i, line := range lines {
+		unit := line
+		if i < len(lines)-1 {
+			unit += "\n"
 		}
-		// A single over-long line is hard-split outside any HTML tag.
-		for len(line) > MaxMessageLen {
-			cut := safeCut(line, MaxMessageLen)
-			out = append(out, line[:cut])
-			line = line[cut:]
+		if unit == "" {
+			continue
 		}
-		cur.WriteString(line)
-		cur.WriteString("\n")
+		// A line that fits an empty chunk starts a new one instead of being
+		// split across the tail of the current chunk.
+		if c.body.Len() > 0 && !c.fits(unit) && c.fitsFresh(unit) {
+			c.flush()
+		}
+		c.feed(unit)
 	}
-	if strings.TrimSpace(cur.String()) != "" {
-		out = append(out, strings.TrimRight(cur.String(), "\n"))
-	}
-	return out
+	c.flush()
+	return c.out
 }
 
-// safeCut returns the largest split offset <= max that is not inside an HTML
-// tag, so chunking never produces an unbalanced entity.
-func safeCut(s string, max int) int {
-	if max <= 0 {
-		return 1
+// chunker accumulates message content while tracking the Telegram tags left
+// open by that content.
+type chunker struct {
+	out    []string
+	stack  []string // opening tags currently open, in order
+	body   strings.Builder
+	prefix string // open tags reopened at the start of the current chunk
+}
+
+func (c *chunker) openPrefix() string { return strings.Join(c.stack, "") }
+
+// flush emits the current body with the tags already open at the chunk start
+// prepended and every still-open tag closed at the end.
+func (c *chunker) flush() {
+	content := c.body.String()
+	if strings.TrimSpace(content) != "" {
+		c.out = append(c.out, c.prefix+content+closeAll(c.stack))
 	}
-	open, closeAt := strings.LastIndexByte(s[:max], '<'), strings.LastIndexByte(s[:max], '>')
-	if open > closeAt {
-		// max lands inside a tag: cut before it when there is room, otherwise
-		// take the whole tag so the next chunk starts on content.
-		if open > 0 {
-			return open
+	c.body.Reset()
+	c.prefix = c.openPrefix()
+}
+
+// fits reports whether s can be appended to the current chunk.
+func (c *chunker) fits(s string) bool {
+	st := append([]string(nil), c.stack...)
+	scanTags(s, &st)
+	return len(c.prefix)+c.body.Len()+len(s)+len(closeAll(st)) <= MaxMessageLen
+}
+
+// fitsFresh reports whether s would fit a chunk started now.
+func (c *chunker) fitsFresh(s string) bool {
+	st := append([]string(nil), c.stack...)
+	scanTags(s, &st)
+	return len(c.openPrefix())+len(s)+len(closeAll(st)) <= MaxMessageLen
+}
+
+// feed appends as much of s as fits, flushing between hard-split segments.
+// Tags are copied whole; only text between them is cut.
+func (c *chunker) feed(s string) {
+	for i := 0; i < len(s); {
+		if s[i] == '<' {
+			if rel := strings.IndexByte(s[i:], '>'); rel >= 0 {
+				end := i + rel + 1
+				c.writeTag(s[i:end])
+				i = end
+				continue
+			}
+			// Unterminated tag: treat the remainder as text.
+			c.writeText(s[i:])
+			return
 		}
-		if end := strings.IndexByte(s, '>'); end >= 0 && end+1 < len(s) {
-			return end + 1
+		end := len(s)
+		if rel := strings.IndexByte(s[i:], '<'); rel > 0 {
+			end = i + rel
+		}
+		c.writeText(s[i:end])
+		i = end
+	}
+}
+
+// writeTag appends one complete tag, flushing the chunk first if the tag plus
+// the closing tags it would need no longer fit.
+func (c *chunker) writeTag(tag string) {
+	after := append([]string(nil), c.stack...)
+	scanTags(tag, &after)
+	if len(c.prefix)+c.body.Len()+len(tag)+len(closeAll(after)) > MaxMessageLen {
+		c.flush()
+	}
+	c.body.WriteString(tag)
+	c.stack = after
+}
+
+// writeText appends a text run, splitting it on rune boundaries between
+// chunks until it is fully consumed.
+func (c *chunker) writeText(s string) {
+	suffix := len(closeAll(c.stack))
+	for len(s) > 0 {
+		room := MaxMessageLen - len(c.prefix) - c.body.Len() - suffix
+		if room >= len(s) {
+			c.body.WriteString(s)
+			return
+		}
+		if room > 0 {
+			k := room
+			for k > 0 && !utf8.RuneStart(s[k]) {
+				k--
+			}
+			if k > 0 {
+				c.body.WriteString(s[:k])
+				s = s[k:]
+				c.flush()
+				continue
+			}
+		}
+		if c.body.Len() > 0 {
+			c.flush()
+			continue
+		}
+		// Not even one rune fits beside the required tags: emit it anyway so
+		// splitting always makes progress.
+		_, size := utf8.DecodeRuneInString(s)
+		c.body.WriteString(s[:size])
+		s = s[size:]
+		c.flush()
+	}
+}
+
+// scanTags replays the tags in s against the open-tag stack.
+func scanTags(s string, stack *[]string) {
+	for i := 0; i < len(s); {
+		lt := strings.IndexByte(s[i:], '<')
+		if lt < 0 {
+			return
+		}
+		lt += i
+		gt := strings.IndexByte(s[lt:], '>')
+		if gt < 0 {
+			return
+		}
+		gt += lt
+		tag := s[lt : gt+1]
+		i = gt + 1
+		switch {
+		case strings.HasPrefix(tag, "</"):
+			popTag(stack, tagName(tag))
+		case strings.HasPrefix(tag, "<!") || strings.HasPrefix(tag, "<?"):
+			// declarations and processing instructions have no stack effect
+		case strings.HasSuffix(tag, "/>"):
+			// self-closing
+		default:
+			*stack = append(*stack, tag)
 		}
 	}
-	return max
+}
+
+// popTag removes the named tag and anything opened above it.
+func popTag(stack *[]string, name string) {
+	for i := len(*stack) - 1; i >= 0; i-- {
+		if strings.EqualFold(tagName((*stack)[i]), name) {
+			*stack = (*stack)[:i]
+			return
+		}
+	}
+}
+
+// closeAll renders closing tags for stack in reverse opening order.
+func closeAll(stack []string) string {
+	if len(stack) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i := len(stack) - 1; i >= 0; i-- {
+		b.WriteString("</" + tagName(stack[i]) + ">")
+	}
+	return b.String()
+}
+
+// tagName extracts the element name from an opening tag string.
+func tagName(tag string) string {
+	if len(tag) < 2 || tag[0] != '<' {
+		return ""
+	}
+	name := strings.TrimPrefix(tag[1:], "/")
+	if i := strings.IndexAny(name, " \t\r\n/>"); i >= 0 {
+		name = name[:i]
+	}
+	return name
 }

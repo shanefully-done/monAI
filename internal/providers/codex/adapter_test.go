@@ -211,6 +211,43 @@ func TestFetchResetFromAfterSeconds(t *testing.T) {
 	}
 }
 
+func TestFetchDuplicateWindowIDs(t *testing.T) {
+	body := `{"rate_limit":{"primary_window":{"used_percent":10},"secondary_window":{"used_percent":80}}}`
+	snap, err := doFetch(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, body)
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	ids := quotaIDs(snap)
+	if len(ids) != 2 || ids[0] == ids[1] {
+		t.Fatalf("expected two distinct quota IDs, got %v", ids)
+	}
+	if ids[0] != "window_unknown" || ids[1] != "window_unknown_2" {
+		t.Errorf("quota IDs = %v", ids)
+	}
+	approx(t, quotaByID(snap, "window_unknown").RemainingPercent, 90)
+	approx(t, quotaByID(snap, "window_unknown_2").RemainingPercent, 20)
+}
+
+func TestFetchResetAtZeroFallsBackToAfterSeconds(t *testing.T) {
+	body := `{"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_at":0,"reset_after_seconds":1800}}}`
+	snap, err := doFetch(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, body)
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	q := quotaByID(snap, "five_hour")
+	if q == nil {
+		t.Fatal("missing five_hour")
+	}
+	want := fixedNow().Add(30 * time.Minute)
+	if q.ResetsAt == nil || !q.ResetsAt.Equal(want) {
+		t.Errorf("resets_at = %v, want %v", q.ResetsAt, want)
+	}
+}
+
 func TestFetchCredits(t *testing.T) {
 	body := `{"plan_type":"pro","rate_limit":{},"credits":{"has_credits":true,"unlimited":false,"balance":12.5}}`
 	snap, err := doFetch(t, func(w http.ResponseWriter, r *http.Request) {

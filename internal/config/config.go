@@ -17,6 +17,8 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
+	"net"
 	"os"
 	"sort"
 	"strconv"
@@ -102,6 +104,9 @@ type APIConfig struct {
 	RateLimitPerMin int
 	ReadTimeout     time.Duration
 	WriteTimeout    time.Duration
+	// TrustedProxies lists CIDRs whose X-Forwarded-For headers are honored.
+	// Empty means the header is never trusted.
+	TrustedProxies []string
 }
 
 // TelegramConfig configures the bot.
@@ -192,11 +197,16 @@ func Load(envFile string) (*Config, error) {
 // FromEnv builds and validates a Config from a KEY=VALUE map.
 func FromEnv(env map[string]string) (*Config, error) {
 	get := func(key string) string { return strings.TrimSpace(env[key]) }
+	g := &envGet{get: get}
+	trustedProxies, terr := parseTrustedProxies(get("API_TRUSTED_PROXIES"))
+	if terr != nil {
+		return nil, terr
+	}
 	cfg := &Config{
 		AppEnv:       defaultStr(get("APP_ENV"), "production"),
 		LogLevel:     defaultStr(get("LOG_LEVEL"), "info"),
 		DatabasePath: defaultStr(get("DATABASE_PATH"), "/data/monai.db"),
-		HTTPTimeout:  time.Duration(mustInt(get, "HTTP_TIMEOUT_SECONDS", 30)) * time.Second,
+		HTTPTimeout:  time.Duration(g.intVal("HTTP_TIMEOUT_SECONDS", 30)) * time.Second,
 	}
 	tz := defaultStr(get("TIMEZONE"), "UTC")
 	loc, err := time.LoadLocation(tz)
@@ -215,44 +225,49 @@ func FromEnv(env map[string]string) (*Config, error) {
 
 	cfg.API = APIConfig{
 		Host:            defaultStr(get("API_HOST"), "0.0.0.0"),
-		Port:            mustInt(get, "API_PORT", 8080),
-		AuthEnabled:     mustBool(get, "API_AUTH_ENABLED", true),
+		Port:            g.intVal("API_PORT", 8080),
+		AuthEnabled:     g.boolVal("API_AUTH_ENABLED", true),
 		Key:             get("API_KEY"),
-		HealthPublic:    mustBool(get, "API_HEALTH_PUBLIC", true),
-		RateLimitPerMin: mustInt(get, "API_RATE_LIMIT_PER_MIN", 120),
+		HealthPublic:    g.boolVal("API_HEALTH_PUBLIC", true),
+		RateLimitPerMin: g.intVal("API_RATE_LIMIT_PER_MIN", 120),
 		ReadTimeout:     15 * time.Second,
 		WriteTimeout:    30 * time.Second,
+		TrustedProxies:  trustedProxies,
 	}
 
 	cfg.Telegram = TelegramConfig{
-		Enabled:        mustBool(get, "TELEGRAM_ENABLED", false),
+		Enabled:        g.boolVal("TELEGRAM_ENABLED", false),
 		BotToken:       get("TELEGRAM_BOT_TOKEN"),
-		AllowedUserIDs: mustInt64List(get, "TELEGRAM_ALLOWED_USER_IDS"),
-		AllowedChatIDs: mustInt64List(get, "TELEGRAM_ALLOWED_CHAT_IDS"),
-		PollTimeout:    time.Duration(mustInt(get, "TELEGRAM_POLL_TIMEOUT_SECONDS", 30)) * time.Second,
+		AllowedUserIDs: g.int64List("TELEGRAM_ALLOWED_USER_IDS"),
+		AllowedChatIDs: g.int64List("TELEGRAM_ALLOWED_CHAT_IDS"),
+		PollTimeout:    time.Duration(g.intVal("TELEGRAM_POLL_TIMEOUT_SECONDS", 30)) * time.Second,
 		APIBase:        defaultStr(get("TELEGRAM_API_BASE"), "https://api.telegram.org"),
 	}
 
 	cfg.Alerts = AlertsConfig{
-		Reset:                  mustBool(get, "ALERT_RESET", true),
-		LowQuota:               mustBool(get, "ALERT_LOW_QUOTA", true),
-		LowQuotaThreshold:      mustFloat(get, "ALERT_LOW_QUOTA_THRESHOLD", 15),
-		LowQuotaTypeThresholds: mustFloatMap(get, "ALERT_LOW_QUOTA_THRESHOLDS"),
-		Exhausted:              mustBool(get, "ALERT_EXHAUSTED", true),
-		ProviderErrors:         mustBool(get, "ALERT_PROVIDER_ERRORS", false),
-		Cooldown:               time.Duration(mustInt(get, "ALERT_COOLDOWN_SECONDS", 3600)) * time.Second,
-		MissedResets:           mustBool(get, "ALERT_MISSED_RESETS", true),
+		Reset:                  g.boolVal("ALERT_RESET", true),
+		LowQuota:               g.boolVal("ALERT_LOW_QUOTA", true),
+		LowQuotaThreshold:      g.floatVal("ALERT_LOW_QUOTA_THRESHOLD", 15),
+		LowQuotaTypeThresholds: g.floatMap("ALERT_LOW_QUOTA_THRESHOLDS"),
+		Exhausted:              g.boolVal("ALERT_EXHAUSTED", true),
+		ProviderErrors:         g.boolVal("ALERT_PROVIDER_ERRORS", false),
+		Cooldown:               time.Duration(g.intVal("ALERT_COOLDOWN_SECONDS", 3600)) * time.Second,
+		MissedResets:           g.boolVal("ALERT_MISSED_RESETS", true),
 	}
 
 	cfg.Sched = SchedConfig{
-		GraceSeconds:          int64(mustInt(get, "RESET_GRACE_PERIOD_SECONDS", 120)),
-		RetryInitialSeconds:   int64(mustInt(get, "RETRY_INITIAL_SECONDS", 60)),
-		RetryMaxSeconds:       int64(mustInt(get, "RETRY_MAX_SECONDS", 1800)),
-		RetryJitterSeconds:    int64(mustInt(get, "RETRY_JITTER_SECONDS", 15)),
-		RetryMaxAttempts:      mustInt(get, "RETRY_MAX_ATTEMPTS", 8),
-		AccountRefreshSeconds: int64(mustInt(get, "ACCOUNT_REFRESH_SECONDS", 300)),
-		MaxIdleSeconds:        int64(mustInt(get, "SCHEDULE_MAX_IDLE_SECONDS", 3600)),
-		StaleAfterSeconds:     int64(mustInt(get, "STALE_AFTER_SECONDS", 900)),
+		GraceSeconds:          int64(g.intVal("RESET_GRACE_PERIOD_SECONDS", 120)),
+		RetryInitialSeconds:   int64(g.intVal("RETRY_INITIAL_SECONDS", 60)),
+		RetryMaxSeconds:       int64(g.intVal("RETRY_MAX_SECONDS", 1800)),
+		RetryJitterSeconds:    int64(g.intVal("RETRY_JITTER_SECONDS", 15)),
+		RetryMaxAttempts:      g.intVal("RETRY_MAX_ATTEMPTS", 8),
+		AccountRefreshSeconds: int64(g.intVal("ACCOUNT_REFRESH_SECONDS", 300)),
+		MaxIdleSeconds:        int64(g.intVal("SCHEDULE_MAX_IDLE_SECONDS", 3600)),
+		StaleAfterSeconds:     int64(g.intVal("STALE_AFTER_SECONDS", 900)),
+	}
+
+	if g.err != nil {
+		return nil, g.err
 	}
 
 	providers, err := parseProviders(env)
@@ -327,8 +342,8 @@ func (c *Config) Validate() error {
 		if c.Telegram.BotToken == "" {
 			add("TELEGRAM_ENABLED=true requires TELEGRAM_BOT_TOKEN")
 		}
-		if len(c.Telegram.AllowedChatIDs) == 0 && len(c.Telegram.AllowedUserIDs) == 0 {
-			add("TELEGRAM_ENABLED=true requires TELEGRAM_ALLOWED_CHAT_IDS and/or TELEGRAM_ALLOWED_USER_IDS")
+		if len(c.Telegram.AllowedChatIDs) == 0 {
+			add("TELEGRAM_ENABLED=true requires TELEGRAM_ALLOWED_CHAT_IDS: proactive notifications are delivered to these chats (TELEGRAM_ALLOWED_USER_IDS only gates commands)")
 		}
 		if c.Telegram.PollTimeout < time.Second || c.Telegram.PollTimeout > 120*time.Second {
 			add("TELEGRAM_POLL_TIMEOUT_SECONDS must be between 1 and 120")
@@ -381,7 +396,7 @@ var providerLevelKeys = map[string]bool{
 // credFields are the credential suffixes recognized in account-scoped keys,
 // longest first so that ACCESS_TOKEN wins over TOKEN.
 var credFields = []string{
-	"access_token", "refresh_token", "client_secret", "account_id",
+	"access_token", "refresh_token", "allow_refresh", "client_secret", "account_id",
 	"api_key", "client_id", "session", "project", "cookie", "secret", "token",
 }
 
@@ -398,10 +413,14 @@ func parseProviders(env map[string]string) ([]ProviderConfig, error) {
 	var out []ProviderConfig
 	for _, pid := range ids {
 		prefix := strings.ToUpper(pid) + "_"
+		enabled, err := mustBool(func(k string) string { return env[k] }, prefix+"ENABLED", false)
+		if err != nil {
+			return nil, err
+		}
 		pc := ProviderConfig{
 			ID:      pid,
 			Name:    defaultStr(strings.TrimSpace(env[prefix+"NAME"]), KnownProviders[pid]),
-			Enabled: mustBool(func(k string) string { return env[k] }, prefix+"ENABLED", false),
+			Enabled: enabled,
 		}
 		accounts := map[string]*AccountConfig{}
 		ensure := func(id string) *AccountConfig {
@@ -438,7 +457,11 @@ func parseProviders(env map[string]string) ([]ProviderConfig, error) {
 				continue
 			}
 			if acctPart, ok := strings.CutSuffix(rest, "_enabled"); ok && acctPart != "" {
-				ensure(acctPart).Enabled = mustBool(func(k string) string { return env[k] }, key, true)
+				enabled, err := mustBool(func(k string) string { return env[k] }, key, true)
+				if err != nil {
+					return nil, err
+				}
+				ensure(acctPart).Enabled = enabled
 				continue
 			}
 			if acctPart, ok := strings.CutSuffix(rest, "_base_url"); ok {
@@ -522,79 +545,191 @@ func splitList(s string) []string {
 	return out
 }
 
-func mustBool(get func(string) string, key string, def bool) bool {
-	v := strings.ToLower(get(key))
-	switch v {
+func mustBool(get func(string) string, key string, def bool) (bool, error) {
+	v := strings.TrimSpace(get(key))
+	switch strings.ToLower(v) {
 	case "":
-		return def
+		return def, nil
 	case "1", "true", "yes", "on":
-		return true
+		return true, nil
 	case "0", "false", "no", "off":
-		return false
+		return false, nil
 	default:
-		return def
+		return def, fmt.Errorf("config: %s=%q: expected true/false", key, v)
 	}
 }
 
-func mustInt(get func(string) string, key string, def int) int {
-	v := get(key)
+func mustInt(get func(string) string, key string, def int) (int, error) {
+	v := strings.TrimSpace(get(key))
 	if v == "" {
-		return def
+		return def, nil
 	}
 	n, err := strconv.Atoi(v)
 	if err != nil {
-		return def
+		return def, fmt.Errorf("config: %s=%q: expected an integer", key, v)
 	}
-	return n
+	return n, nil
 }
 
-func mustInt64List(get func(string) string, key string) []int64 {
+// mustInt64List parses a comma-separated list of integers. An empty value
+// yields an empty list; any malformed entry is an error.
+func mustInt64List(get func(string) string, key string) ([]int64, error) {
 	var out []int64
 	for _, part := range splitList(get(key)) {
-		if n, err := strconv.ParseInt(part, 10, 64); err == nil {
-			out = append(out, n)
+		n, err := strconv.ParseInt(part, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("config: %s: invalid integer %q", key, part)
 		}
+		out = append(out, n)
 	}
-	return out
+	return out, nil
 }
 
-func mustFloat(get func(string) string, key string, def float64) float64 {
-	v := get(key)
+func mustFloat(get func(string) string, key string, def float64) (float64, error) {
+	v := strings.TrimSpace(get(key))
 	if v == "" {
-		return def
+		return def, nil
 	}
 	f, err := strconv.ParseFloat(v, 64)
-	if err != nil {
-		return def
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return def, fmt.Errorf("config: %s=%q: expected a finite number", key, v)
 	}
-	return f
+	return f, nil
 }
 
-// mustFloatMap parses "rolling=20,weekly=10" into per-type thresholds. Invalid
-// or out-of-range entries are dropped; a dropped override simply falls back to
-// the global threshold.
-func mustFloatMap(get func(string) string, key string) map[string]float64 {
-	raw := get(key)
+// allowedQuotaTypes are the quota type names accepted in per-type threshold
+// overrides, mirroring internal/model's Type* constants.
+var allowedQuotaTypes = map[string]bool{
+	"rolling": true,
+	"hourly":  true,
+	"daily":   true,
+	"weekly":  true,
+	"monthly": true,
+	"other":   true,
+}
+
+// mustFloatMap parses "rolling=20,weekly=10" into per-type thresholds. An
+// empty value yields no overrides; unknown type names, malformed entries and
+// non-finite or out-of-range values are errors.
+func mustFloatMap(get func(string) string, key string) (map[string]float64, error) {
+	raw := strings.TrimSpace(get(key))
 	if raw == "" {
-		return nil
+		return nil, nil
 	}
 	out := map[string]float64{}
 	for _, part := range strings.Split(raw, ",") {
-		name, value, ok := strings.Cut(part, "=")
-		if !ok {
+		part = strings.TrimSpace(part)
+		if part == "" {
 			continue
 		}
+		name, value, ok := strings.Cut(part, "=")
+		if !ok {
+			return nil, fmt.Errorf("config: %s: invalid entry %q: expected type=value", key, part)
+		}
 		name = strings.ToLower(strings.TrimSpace(name))
-		f, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
-		if err != nil || name == "" || f <= 0 || f > 100 {
-			continue
+		if !allowedQuotaTypes[name] {
+			return nil, fmt.Errorf("config: %s: unknown quota type %q", key, name)
+		}
+		value = strings.TrimSpace(value)
+		f, err := strconv.ParseFloat(value, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, fmt.Errorf("config: %s: quota type %s: expected a finite number, got %q", key, name, value)
+		}
+		if f <= 0 || f > 100 {
+			return nil, fmt.Errorf("config: %s: quota type %s: threshold %v must be in (0,100]", key, name, f)
 		}
 		out[name] = f
 	}
 	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// parseTrustedProxies validates a comma-separated CIDR list. Empty means no
+// proxy is trusted.
+func parseTrustedProxies(raw string) ([]string, error) {
+	parts := splitList(raw)
+	if len(parts) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if _, _, err := net.ParseCIDR(p); err != nil {
+			return nil, fmt.Errorf("config: API_TRUSTED_PROXIES=%q: invalid CIDR %q", raw, p)
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// envGet wraps the strict must* helpers so FromEnv can keep struct literals
+// readable: the first parse error is recorded and returned after the config is
+// assembled.
+type envGet struct {
+	get func(string) string
+	err error
+}
+
+func (g *envGet) fail(err error) {
+	if g.err == nil {
+		g.err = err
+	}
+}
+
+func (g *envGet) boolVal(key string, def bool) bool {
+	if g.err != nil {
+		return def
+	}
+	v, err := mustBool(g.get, key, def)
+	if err != nil {
+		g.fail(err)
+	}
+	return v
+}
+
+func (g *envGet) intVal(key string, def int) int {
+	if g.err != nil {
+		return def
+	}
+	v, err := mustInt(g.get, key, def)
+	if err != nil {
+		g.fail(err)
+	}
+	return v
+}
+
+func (g *envGet) floatVal(key string, def float64) float64 {
+	if g.err != nil {
+		return def
+	}
+	v, err := mustFloat(g.get, key, def)
+	if err != nil {
+		g.fail(err)
+	}
+	return v
+}
+
+func (g *envGet) int64List(key string) []int64 {
+	if g.err != nil {
 		return nil
 	}
-	return out
+	v, err := mustInt64List(g.get, key)
+	if err != nil {
+		g.fail(err)
+	}
+	return v
+}
+
+func (g *envGet) floatMap(key string) map[string]float64 {
+	if g.err != nil {
+		return nil
+	}
+	v, err := mustFloatMap(g.get, key)
+	if err != nil {
+		g.fail(err)
+	}
+	return v
 }
 
 func defaultStr(v, def string) string {

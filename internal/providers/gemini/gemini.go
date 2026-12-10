@@ -103,6 +103,9 @@ func (f *flexFloat) UnmarshalJSON(b []byte) error {
 	if err != nil {
 		return fmt.Errorf("invalid numeric value: %w", err)
 	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return fmt.Errorf("invalid numeric value: %q is not finite", s)
+	}
 	f.set = true
 	f.value = v
 	return nil
@@ -224,8 +227,9 @@ func (c *client) refresh(ctx context.Context) error {
 	}
 
 	var tr struct {
-		AccessToken string `json:"access_token"`
-		ExpiresIn   int64  `json:"expires_in"`
+		AccessToken  string `json:"access_token"`
+		ExpiresIn    int64  `json:"expires_in"`
+		RefreshToken string `json:"refresh_token"`
 	}
 	if err := json.Unmarshal(raw, &tr); err != nil {
 		return fmt.Errorf("%w: decode token refresh: %v", ErrAuth, err)
@@ -239,6 +243,9 @@ func (c *client) refresh(ctx context.Context) error {
 	fields := map[string]string{"access_token": tr.AccessToken}
 	if tr.ExpiresIn > 0 {
 		fields["expires_in"] = strconv.FormatInt(tr.ExpiresIn, 10)
+	}
+	if tr.RefreshToken != "" {
+		fields["refresh_token"] = tr.RefreshToken
 	}
 	if err := c.req.SaveCredentials(fields); err != nil {
 		return fmt.Errorf("gemini: persist refreshed credentials: %w", err)
@@ -414,6 +421,9 @@ func unsupportedQuota(reasonCode string) model.Quota {
 	}
 }
 
+// isFinite reports whether v is neither NaN nor an infinity.
+func isFinite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+
 func normalizeBucket(b bucket) model.Quota {
 	tokenType := strings.ToLower(strings.TrimSpace(b.TokenType))
 	modelID := strings.TrimSpace(b.ModelID)
@@ -438,17 +448,26 @@ func normalizeBucket(b bucket) model.Quota {
 	}
 
 	fraction := b.RemainingFraction.ptr()
+	if fraction != nil && !isFinite(*fraction) {
+		fraction = nil
+	}
+	var clampedFraction *float64
 	if fraction != nil {
-		pct := *fraction * 100
+		clamped := math.Max(0, math.Min(1, *fraction))
+		clampedFraction = &clamped
+		pct := clamped * 100
 		q.RemainingPercent = &pct
-		q.Metadata["remainingFraction"] = *fraction
+		q.Metadata["remainingFraction"] = clamped
 	}
 
 	remaining := b.RemainingAmount.ptr()
+	if remaining != nil && !isFinite(*remaining) {
+		remaining = nil
+	}
 	if remaining != nil {
 		q.Remaining = remaining
-		if fraction != nil && *fraction > 0 {
-			total := math.Round(*remaining / *fraction)
+		if clampedFraction != nil && *clampedFraction > 0 {
+			total := math.Round(*remaining / *clampedFraction)
 			q.Total = &total
 		}
 	}

@@ -199,6 +199,9 @@ func (Adapter) Fetch(ctx context.Context, req provider.FetchRequest) (*model.Sna
 			})
 		}
 	}
+	// Repeated rows of the same kind normalize to the same ID (every TIME_LIMIT
+	// row is "mcp"); suffix later occurrences so IDs stay unique in the snapshot.
+	dedupeQuotaIDs(snap.Quotas)
 	if len(snap.Quotas) == 0 {
 		snap.Quotas = []model.Quota{{
 			ID:     "quota",
@@ -214,6 +217,34 @@ func (Adapter) Fetch(ctx context.Context, req provider.FetchRequest) (*model.Sna
 		snap.Notes = append(snap.Notes, "provider returned no quota limits")
 	}
 	return snap, nil
+}
+
+// dedupeQuotaIDs makes quota IDs unique within a snapshot. The first occurrence
+// of an ID is kept unchanged; each later duplicate is suffixed with _2, _3, …
+// in slice order. Names are preserved.
+func dedupeQuotaIDs(quotas []model.Quota) {
+	seen := make(map[string]int, len(quotas))
+	used := make(map[string]struct{}, len(quotas))
+	for i := range quotas {
+		id := quotas[i].ID
+		if _, ok := used[id]; !ok {
+			used[id] = struct{}{}
+			seen[id] = 1
+			continue
+		}
+		n := seen[id] + 1
+		candidate := fmt.Sprintf("%s_%d", id, n)
+		for {
+			if _, taken := used[candidate]; !taken {
+				break
+			}
+			n++
+			candidate = fmt.Sprintf("%s_%d", id, n)
+		}
+		seen[id] = n
+		used[candidate] = struct{}{}
+		quotas[i].ID = candidate
+	}
 }
 
 // normalizeTokens maps a TOKENS_LIMIT row. `percentage` is the percentage

@@ -47,11 +47,11 @@ func Open(ctx context.Context, path string) (*DB, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("store: empty database path")
 	}
-	dsn, dir, err := buildDSN(path)
+	dsn, filePath, dir, err := buildDSN(path)
 	if err != nil {
 		return nil, err
 	}
-	if dir != "" && !strings.HasPrefix(path, "file:") {
+	if dir != "" {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
 			return nil, fmt.Errorf("store: create data dir: %w", err)
 		}
@@ -72,8 +72,8 @@ func Open(ctx context.Context, path string) (*DB, error) {
 	}
 	// The database holds quota history and notification payloads; keep it
 	// readable only by the service user.
-	if !strings.HasPrefix(path, "file:") {
-		if err := os.Chmod(path, 0o600); err != nil {
+	if filePath != "" {
+		if err := os.Chmod(filePath, 0o600); err != nil {
 			sqlDB.Close()
 			return nil, fmt.Errorf("store: secure database file: %w", err)
 		}
@@ -90,10 +90,13 @@ func Open(ctx context.Context, path string) (*DB, error) {
 	return db, nil
 }
 
-func buildDSN(path string) (dsn, dir string, err error) {
+// buildDSN turns a path or file: URI into a driver DSN. It also returns the
+// on-disk database path and the directory to create, both empty when the URI
+// has no filesystem path (e.g. file::memory:).
+func buildDSN(path string) (dsn, filePath, dir string, err error) {
 	q := url.Values{}
-	q.Set("_pragma", "") // placeholder removed below
-	q.Del("_pragma")
+	// Start write transactions in IMMEDIATE mode so InTx matches its contract.
+	q.Set("_txlock", "immediate")
 	pragmas := []string{
 		"journal_mode(WAL)",
 		"busy_timeout(10000)",
@@ -107,7 +110,15 @@ func buildDSN(path string) (dsn, dir string, err error) {
 	if strings.HasPrefix(path, "file:") {
 		u, perr := url.Parse(path)
 		if perr != nil {
-			return "", "", fmt.Errorf("store: parse dsn: %w", perr)
+			return "", "", "", fmt.Errorf("store: parse dsn: %w", perr)
+		}
+		if p := fileURIPath(u); p != "" {
+			abs, aerr := filepath.Abs(p)
+			if aerr != nil {
+				return "", "", "", fmt.Errorf("store: resolve path: %w", aerr)
+			}
+			filePath = abs
+			dir = filepath.Dir(abs)
 		}
 		uv := u.Query()
 		for k, vs := range q {
@@ -115,15 +126,28 @@ func buildDSN(path string) (dsn, dir string, err error) {
 				uv.Add(k, v)
 			}
 		}
+		uv.Set("_txlock", "immediate")
 		u.RawQuery = uv.Encode()
-		return u.String(), "", nil
+		return u.String(), filePath, dir, nil
 	}
 	abs, aerr := filepath.Abs(path)
 	if aerr != nil {
-		return "", "", fmt.Errorf("store: resolve path: %w", aerr)
+		return "", "", "", fmt.Errorf("store: resolve path: %w", aerr)
 	}
 	dir = filepath.Dir(abs)
-	return "file:" + abs + "?" + q.Encode(), dir, nil
+	return "file:" + abs + "?" + q.Encode(), abs, dir, nil
+}
+
+// fileURIPath returns the filesystem path carried by a file: URI, or "" when
+// the URI names no on-disk file (e.g. file::memory:).
+func fileURIPath(u *url.URL) string {
+	if u.Path != "" {
+		return u.Path
+	}
+	if u.Opaque != "" && !strings.HasPrefix(u.Opaque, ":") {
+		return u.Opaque
+	}
+	return ""
 }
 
 func (d *DB) applyPragmas(ctx context.Context) error {
@@ -131,6 +155,9 @@ func (d *DB) applyPragmas(ctx context.Context) error {
 	var mode string
 	if err := d.sql.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&mode); err != nil {
 		return fmt.Errorf("store: journal_mode: %w", err)
+	}
+	if !strings.EqualFold(mode, "wal") {
+		return fmt.Errorf("store: WAL did not engage (journal_mode=%q)", mode)
 	}
 	return nil
 }

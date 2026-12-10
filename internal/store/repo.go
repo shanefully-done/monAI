@@ -140,6 +140,10 @@ func (d *DB) SaveSnapshot(ctx context.Context, snap *model.Snapshot) (map[string
 			}
 			prev[qs.QuotaID] = qs
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
 		if err := rows.Close(); err != nil {
 			return err
 		}
@@ -460,11 +464,11 @@ func (d *DB) NextPendingSchedule(ctx context.Context) (int64, error) {
 	return v.Int64, nil
 }
 
-// ReschedulePending moves a pending schedule to a later check.
+// ReschedulePending moves a pending or superseded schedule to a later check.
 func (d *DB) ReschedulePending(ctx context.Context, id int64, nextCheck int64, attempts int) error {
 	_, err := d.sql.ExecContext(ctx, `
-		UPDATE schedule SET next_check_at = ?, attempts = ?, updated_at = ?
-		WHERE id = ? AND state = 'pending'`, nextCheck, attempts, d.nowUnix(), id)
+		UPDATE schedule SET next_check_at = ?, attempts = ?, state = 'pending', updated_at = ?
+		WHERE id = ? AND state IN ('pending', 'superseded')`, nextCheck, attempts, d.nowUnix(), id)
 	return err
 }
 
@@ -473,7 +477,7 @@ func (d *DB) ReschedulePending(ctx context.Context, id int64, nextCheck int64, a
 // never re-verifies a window that has already been accounted for.
 func (d *DB) CloseSupersededSchedules(ctx context.Context, providerID, accountID, quotaID string, newResetAt int64) error {
 	_, err := d.sql.ExecContext(ctx, `
-		UPDATE schedule SET state = 'confirmed', updated_at = ?
+		UPDATE schedule SET state = 'superseded', updated_at = ?
 		WHERE provider_id = ? AND account_id = ? AND quota_id = ?
 		  AND state = 'pending' AND expected_reset_at < ?`,
 		d.nowUnix(), providerID, accountID, quotaID, newResetAt)
@@ -633,7 +637,7 @@ func (d *DB) DueNotifications(ctx context.Context, now int64, limit int) ([]Noti
 	rows, err := d.sql.QueryContext(ctx, `
 		SELECT id, dedupe_key, kind, provider_id, account_id, quota_id, payload,
 		       created_at, next_attempt_at, attempts, COALESCE(last_error, '')
-		FROM notifications WHERE delivered_at IS NULL AND next_attempt_at <= ?
+		FROM notifications WHERE state = 'pending' AND next_attempt_at <= ?
 		ORDER BY next_attempt_at LIMIT ?`, now, limit)
 	if err != nil {
 		return nil, err
@@ -654,8 +658,17 @@ func (d *DB) DueNotifications(ctx context.Context, now int64, limit int) ([]Noti
 // MarkNotificationDelivered records confirmed delivery.
 func (d *DB) MarkNotificationDelivered(ctx context.Context, id int64) error {
 	_, err := d.sql.ExecContext(ctx, `
-		UPDATE notifications SET delivered_at = ?, attempts = attempts + 1, last_error = NULL
+		UPDATE notifications SET state = 'delivered', delivered_at = ?,
+			attempts = attempts + 1, last_error = NULL
 		WHERE id = ?`, d.nowUnix(), id)
+	return err
+}
+
+// MarkNotificationAbandoned marks a notification as permanently failed.
+func (d *DB) MarkNotificationAbandoned(ctx context.Context, id int64, reason string) error {
+	_, err := d.sql.ExecContext(ctx, `
+		UPDATE notifications SET state = 'abandoned', delivered_at = NULL, last_error = ?
+		WHERE id = ?`, reason, id)
 	return err
 }
 
@@ -670,7 +683,7 @@ func (d *DB) MarkNotificationFailed(ctx context.Context, id int64, nextAttempt i
 // PendingNotificationCount counts undelivered notifications.
 func (d *DB) PendingNotificationCount(ctx context.Context) (int, error) {
 	var n int
-	err := d.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM notifications WHERE delivered_at IS NULL`).Scan(&n)
+	err := d.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM notifications WHERE state = 'pending'`).Scan(&n)
 	return n, err
 }
 
@@ -679,6 +692,61 @@ func (d *DB) PendingScheduleCount(ctx context.Context) (int, error) {
 	var n int
 	err := d.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM schedule WHERE state = 'pending'`).Scan(&n)
 	return n, err
+}
+
+// PruneResult reports how many rows Prune deleted.
+type PruneResult struct{ Snapshots, Notifications, Schedules int64 }
+
+// Prune deletes rows older than cutoff in one transaction: historical
+// snapshots (keeping the newest row per provider/account), notifications in a
+// terminal state, and terminal schedule rows.
+func (d *DB) Prune(ctx context.Context, cutoff time.Time) (PruneResult, error) {
+	var res PruneResult
+	err := d.InTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		cut := cutoff.Unix()
+
+		snaps, err := tx.ExecContext(ctx, `
+			DELETE FROM snapshots
+			WHERE fetched_at < ?
+			  AND EXISTS (
+				SELECT 1 FROM snapshots newer
+				WHERE newer.provider_id = snapshots.provider_id
+				  AND newer.account_id = snapshots.account_id
+				  AND (newer.fetched_at > snapshots.fetched_at
+				       OR (newer.fetched_at = snapshots.fetched_at AND newer.id > snapshots.id))
+			  )`, cut)
+		if err != nil {
+			return fmt.Errorf("store: prune snapshots: %w", err)
+		}
+		if res.Snapshots, err = snaps.RowsAffected(); err != nil {
+			return fmt.Errorf("store: prune snapshots: %w", err)
+		}
+
+		notifs, err := tx.ExecContext(ctx, `
+			DELETE FROM notifications
+			WHERE state IN ('delivered', 'abandoned') AND created_at < ?`, cut)
+		if err != nil {
+			return fmt.Errorf("store: prune notifications: %w", err)
+		}
+		if res.Notifications, err = notifs.RowsAffected(); err != nil {
+			return fmt.Errorf("store: prune notifications: %w", err)
+		}
+
+		scheds, err := tx.ExecContext(ctx, `
+			DELETE FROM schedule
+			WHERE state IN ('confirmed', 'abandoned', 'superseded') AND updated_at < ?`, cut)
+		if err != nil {
+			return fmt.Errorf("store: prune schedules: %w", err)
+		}
+		if res.Schedules, err = scheds.RowsAffected(); err != nil {
+			return fmt.Errorf("store: prune schedules: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return PruneResult{}, err
+	}
+	return res, nil
 }
 
 // --- app state ---

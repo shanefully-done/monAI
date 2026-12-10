@@ -124,6 +124,13 @@ var migrations = []migration{
 			)`,
 		},
 	},
+	{
+		version: 2,
+		name:    "notification_state",
+		stmts: []string{
+			`ALTER TABLE notifications ADD COLUMN state TEXT NOT NULL DEFAULT 'pending'`,
+		},
+	},
 }
 
 // Migrate applies pending migrations in order inside transactions.
@@ -147,6 +154,10 @@ func (d *DB) Migrate(ctx context.Context) error {
 			return err
 		}
 		applied[v] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("store: read migrations: %w", err)
 	}
 	if err := rows.Close(); err != nil {
 		return err

@@ -17,7 +17,11 @@ func ParseDotEnv(r io.Reader) (map[string]string, error) {
 	lineNo := 0
 	for sc.Scan() {
 		lineNo++
-		line := strings.TrimSpace(sc.Text())
+		line := sc.Text()
+		if lineNo == 1 {
+			line = strings.TrimPrefix(line, "\ufeff")
+		}
+		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -63,7 +67,10 @@ func parseValue(raw string) (string, error) {
 					b.WriteByte('\t')
 				case 'r':
 					b.WriteByte('\r')
+				case '\\', '"':
+					b.WriteByte(c)
 				default:
+					b.WriteByte('\\')
 					b.WriteByte(c)
 				}
 				escaped = false

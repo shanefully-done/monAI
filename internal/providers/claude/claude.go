@@ -30,12 +30,14 @@ package claude
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -207,9 +209,9 @@ func doGet(ctx context.Context, client *http.Client, url, token string) (*http.R
 	return client.Do(r)
 }
 
-// refreshToken exchanges the refresh token for a new access token and persists
-// the rotated credentials. The token service is overridable with the
-// `auth_base_url` credential for tests.
+// refreshToken exchanges the refresh token for a new access token and attempts
+// to persist the rotated credentials (best-effort). The token service is
+// overridable with the `auth_base_url` credential for tests.
 func refreshToken(ctx context.Context, client *http.Client, req provider.FetchRequest, refresh string) (string, error) {
 	authBase := strings.TrimRight(strings.TrimSpace(req.Account.Credential("auth_base_url")), "/")
 	if authBase == "" {
@@ -257,9 +259,9 @@ func refreshToken(ctx context.Context, client *http.Client, req provider.FetchRe
 	if tok.RefreshToken != "" {
 		fields["refresh_token"] = tok.RefreshToken
 	}
-	if err := req.SaveCredentials(fields); err != nil {
-		return "", fmt.Errorf("claude: save refreshed credentials: %w", err)
-	}
+	// Persisting the rotation is best-effort: the fresh access token still
+	// works for this fetch, so a write failure must not discard it.
+	_ = req.SaveCredentials(fields)
 	return tok.AccessToken, nil
 }
 
@@ -275,10 +277,37 @@ func newQuotaSet() *quotaSet {
 }
 
 func (s *quotaSet) put(q model.Quota) {
-	if _, ok := s.byID[q.ID]; !ok {
+	old, ok := s.byID[q.ID]
+	if !ok {
 		s.order = append(s.order, q.ID)
+		s.byID[q.ID] = q
+		return
+	}
+	// An info-only entry (no percentage, no reset) must not erase data the
+	// provider already reported for the same window.
+	if q.RemainingPercent == nil && q.ResetsAt == nil && (old.RemainingPercent != nil || old.ResetsAt != nil) {
+		q.RemainingPercent = old.RemainingPercent
+		q.ResetsAt = old.ResetsAt
+		q.Status = old.Status
+		q.Unit = old.Unit
+		q.Metadata = mergeMeta(old.Metadata, q.Metadata)
 	}
 	s.byID[q.ID] = q
+}
+
+// mergeMeta keeps existing keys and lets new keys win.
+func mergeMeta(old, next map[string]any) map[string]any {
+	if len(old) == 0 {
+		return next
+	}
+	out := make(map[string]any, len(old)+len(next))
+	for k, v := range old {
+		out[k] = v
+	}
+	for k, v := range next {
+		out[k] = v
+	}
+	return out
 }
 
 func (s *quotaSet) list() []model.Quota {
@@ -314,8 +343,9 @@ func normalize(req provider.FetchRequest, doc *respBody) *model.Snapshot {
 	}
 
 	// limits[] is authoritative when present; it overrides matching IDs.
-	for _, lim := range doc.Limits {
-		if q, ok := limitQuota(lim); ok {
+	scopedIDs := scopedLimitIDs(doc.Limits)
+	for i, lim := range doc.Limits {
+		if q, ok := limitQuota(lim, scopedIDs[i]); ok {
 			set.put(q)
 		}
 	}
@@ -374,9 +404,64 @@ func applyWindow(q *model.Quota, usedPct *float64, resets *time.Time) {
 	q.Status = model.StatusAvailable
 }
 
-// limitQuota maps a limits[] entry. Unknown kinds are kept as unsupported
-// entries so operators notice new window types.
-func limitQuota(lim limitResp) (model.Quota, bool) {
+// scopeDisplay returns the trimmed display name of a scoped limit.
+func scopeDisplay(lim limitResp) string {
+	if lim.Scope != nil && lim.Scope.Model != nil {
+		return strings.TrimSpace(lim.Scope.Model.DisplayName)
+	}
+	return ""
+}
+
+// scopedLimitIDs assigns unique, stable IDs to weekly_scoped limits, one per
+// limits[] entry (empty for other kinds). Distinct display names can slugify
+// to the same ID, so every ID in such a group gets a short hash suffix; unnamed
+// collisions fall back to a 1-based occurrence number.
+func scopedLimitIDs(limits []limitResp) []string {
+	ids := make([]string, len(limits))
+	bases := make([]string, len(limits))
+	counts := make(map[string]int)
+	for i, lim := range limits {
+		if lim.Kind != "weekly_scoped" {
+			continue
+		}
+		slug := slugify(scopeDisplay(lim))
+		if slug == "" {
+			slug = "scoped"
+		}
+		bases[i] = "weekly_" + slug
+		counts[bases[i]]++
+	}
+	used := make(map[string]bool)
+	for i, lim := range limits {
+		if lim.Kind != "weekly_scoped" {
+			continue
+		}
+		base, display := bases[i], scopeDisplay(lim)
+		id := base
+		n := 0
+		if counts[base] > 1 {
+			if display == "" {
+				n++
+				id = base + "_" + strconv.Itoa(n)
+			} else {
+				sum := sha1.Sum([]byte(strings.ToLower(display)))
+				id = base + "_" + fmt.Sprintf("%x", sum)[:6]
+			}
+		}
+		for used[id] {
+			n++
+			id = base + "_" + strconv.Itoa(n)
+		}
+		used[id] = true
+		ids[i] = id
+	}
+	return ids
+}
+
+// limitQuota maps a limits[] entry. scopedID is the precomputed unique ID for
+// a weekly_scoped entry. Unknown kinds are kept as unsupported entries so
+// operators notice new window types.
+func limitQuota(lim limitResp, scopedID string) (model.Quota, bool) {
 	var (
 		id, name, typ string
 		window        int64
@@ -388,15 +473,15 @@ func limitQuota(lim limitResp) (model.Quota, bool) {
 	case "weekly_all":
 		id, name, typ, window = "weekly", "Weekly quota", model.TypeWeekly, 604800
 	case "weekly_scoped":
-		display := ""
-		if lim.Scope != nil && lim.Scope.Model != nil {
-			display = strings.TrimSpace(lim.Scope.Model.DisplayName)
+		display := scopeDisplay(lim)
+		id, typ, window = scopedID, model.TypeWeekly, 604800
+		if id == "" {
+			slug := slugify(display)
+			if slug == "" {
+				slug = "scoped"
+			}
+			id = "weekly_" + slug
 		}
-		slug := slugify(display)
-		if slug == "" {
-			slug = "scoped"
-		}
-		id, typ, window = "weekly_"+slug, model.TypeWeekly, 604800
 		if display != "" {
 			name = display + " quota"
 			meta["model"] = display
