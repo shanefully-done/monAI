@@ -42,9 +42,17 @@ type batch struct {
 	notifs []store.Notification
 }
 
+// maxNotificationAttempts is the delivery attempt cap after which a row is
+// abandoned instead of retried forever.
+const maxNotificationAttempts = 10
+
 // RunDue delivers every notification whose retry time has arrived. It returns
 // the number of successfully delivered messages.
 func (n *Notifier) RunDue(ctx context.Context) (int, error) {
+	if len(n.chats) == 0 {
+		n.e.log.Error("no telegram chat targets configured; notifications remain pending")
+		return 0, nil
+	}
 	if n.bot == nil {
 		return 0, nil
 	}
@@ -58,9 +66,16 @@ func (n *Notifier) RunDue(ctx context.Context) (int, error) {
 	for _, b := range batches {
 		msg, err := n.render(ctx, b)
 		if err != nil {
-			// A rendering failure is permanent; record it and stop retrying
-			// forever by scheduling far in the future.
+			// A rendering failure is permanent; schedule far in the future and
+			// abandon the row once a few attempts have proven it will never
+			// render.
 			for _, notif := range b.notifs {
+				attempts := notif.Attempts + 1
+				if attempts >= 3 {
+					_ = n.e.db.MarkNotificationAbandoned(ctx, notif.ID, err.Error())
+					n.e.log.Error("notification abandoned", "id", notif.ID, "kind", notif.Kind, "attempts", attempts, "err", err)
+					continue
+				}
 				_ = n.e.db.MarkNotificationFailed(ctx, notif.ID, now.Add(24*time.Hour).Unix(), err.Error())
 				n.e.log.Error("notification render failed", "id", notif.ID, "kind", notif.Kind, "err", err)
 			}
@@ -114,8 +129,14 @@ func (n *Notifier) deliver(ctx context.Context, b batch, msg string) bool {
 	if lastErr != nil {
 		for _, notif := range b.notifs {
 			attempts := notif.Attempts + 1
+			errMsg := truncate(telegramSafe(lastErr), 200)
+			if attempts >= maxNotificationAttempts {
+				_ = n.e.db.MarkNotificationAbandoned(ctx, notif.ID, errMsg)
+				n.e.log.Error("notification abandoned", "id", notif.ID, "kind", notif.Kind, "attempts", attempts, "err", lastErr)
+				continue
+			}
 			next := n.e.Now().Add(n.e.Backoff(attempts))
-			_ = n.e.db.MarkNotificationFailed(ctx, notif.ID, next.Unix(), truncate(telegramSafe(lastErr), 200))
+			_ = n.e.db.MarkNotificationFailed(ctx, notif.ID, next.Unix(), errMsg)
 			n.e.log.Warn("notification delivery failed", "id", notif.ID, "kind", notif.Kind, "attempts", attempts, "err", lastErr)
 		}
 		return false
@@ -184,7 +205,30 @@ func (n *Notifier) render(ctx context.Context, b batch) (string, error) {
 		}
 		return render.Reset(env, snap, items), nil
 	case "low_quota", "exhausted":
-		q := findQuota(snap, first.QuotaID)
+		var payload struct {
+			QuotaName        string   `json:"quota_name"`
+			RemainingPercent *float64 `json:"remaining_percent"`
+		}
+		_ = json.Unmarshal([]byte(first.Payload), &payload)
+		var q *model.Quota
+		if payload.RemainingPercent != nil {
+			// The alert must state the condition observed at detection time,
+			// not the live quota which may already have recovered.
+			name := payload.QuotaName
+			if name == "" {
+				name = first.QuotaID
+			}
+			pct := *payload.RemainingPercent
+			q = &model.Quota{
+				ID:               first.QuotaID,
+				Name:             name,
+				Kind:             model.KindQuota,
+				Status:           model.StatusAvailable,
+				RemainingPercent: &pct,
+			}
+		} else {
+			q = findQuota(snap, first.QuotaID)
+		}
 		return render.Alert(env, first.Kind, snap, q, alertDetail(first, q)), nil
 	case "provider_error", "provider_recovered":
 		var payload struct {

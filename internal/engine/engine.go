@@ -163,14 +163,18 @@ func (e *Engine) RefreshAccount(ctx context.Context, acct config.AccountConfig) 
 		AllowRefresh:    acct.Credentials["allow_refresh"] == "true",
 	})
 	if err != nil {
-		e.recordFailure(ctx, acct, err)
-		e.maybeNotifyProviderError(ctx, acct, err, now)
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		e.recordFailure(rctx, acct, err)
+		e.maybeNotifyProviderError(rctx, acct, err, now)
 		return RefreshResult{Err: err}
 	}
 	if snap == nil {
 		err := errors.New("engine: adapter returned nil snapshot")
-		e.recordFailure(ctx, acct, err)
-		e.maybeNotifyProviderError(ctx, acct, err, now)
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		e.recordFailure(rctx, acct, err)
+		e.maybeNotifyProviderError(rctx, acct, err, now)
 		return RefreshResult{Err: err}
 	}
 	if snap.FetchedAt.IsZero() {
@@ -188,6 +192,10 @@ func (e *Engine) RefreshAccount(ctx context.Context, acct config.AccountConfig) 
 	prevStates, err := e.db.SaveSnapshot(ctx, snap)
 	if err != nil {
 		e.log.Error("store snapshot failed", "provider", acct.ProviderID, "account", acct.ID, "err", err)
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		e.recordFailure(rctx, acct, err)
+		e.maybeNotifyProviderError(rctx, acct, err, now)
 		return RefreshResult{Err: err}
 	}
 	e.recordSuccess(ctx, acct, snap)
@@ -196,7 +204,7 @@ func (e *Engine) RefreshAccount(ctx context.Context, acct config.AccountConfig) 
 }
 
 // httpClient returns the shared client used for adapter fetches.
-func (e *Engine) httpClient() *http.Client { return sharedHTTPClient() }
+func (e *Engine) httpClient() *http.Client { return sharedHTTPClient(e.cfg.HTTPTimeout) }
 
 func (e *Engine) recordSuccess(ctx context.Context, acct config.AccountConfig, snap *model.Snapshot) {
 	prev, _ := e.db.HealthFor(ctx, acct.ProviderID, acct.ID)
@@ -378,19 +386,25 @@ func (e *Engine) evaluateAlerts(ctx context.Context, acct config.AccountConfig, 
 	}
 	kind := "low_quota"
 	enabled := e.cfg.Alerts.LowQuota
+	// Quotas without a reset instant have no cycle to bucket on; the current
+	// time keeps later crossings distinct instead of collapsing them onto 0.
+	cycle := e.resetCycleID(q)
+	if cycle == 0 {
+		cycle = e.Now().Unix()
+	}
 	dedupe := fmt.Sprintf("%s:%s:%s:low:%d:%d", acct.ProviderID, acct.ID, q.ID,
-		e.resetCycleID(q), int64(remaining/10))
+		cycle, int64(remaining/10))
 	if newState == "exhausted" {
 		kind = "exhausted"
 		enabled = e.cfg.Alerts.Exhausted
-		dedupe = fmt.Sprintf("%s:%s:%s:exhausted:%d", acct.ProviderID, acct.ID, q.ID, e.resetCycleID(q))
+		dedupe = fmt.Sprintf("%s:%s:%s:exhausted:%d", acct.ProviderID, acct.ID, q.ID, cycle)
 	}
 	if !enabled {
 		return
 	}
 	payload, _ := json.Marshal(map[string]any{
 		"quota_id": q.ID, "quota_name": q.Name, "remaining_percent": remaining,
-		"threshold": threshold, "reset_at": e.resetCycleID(q),
+		"threshold": threshold, "reset_at": cycle,
 	})
 	e.enqueueNotification(ctx, kind, acct, q.ID, dedupe, payload)
 }
@@ -425,7 +439,12 @@ func (e *Engine) maybeNotifyProviderError(ctx context.Context, acct config.Accou
 	if h.ConsecutiveFailures < 3 {
 		return
 	}
-	dedupe := fmt.Sprintf("%s:%s:provider_error:%d", acct.ProviderID, acct.ID, now.Unix()/3600)
+	cool := e.cfg.Alerts.Cooldown
+	if cool < time.Minute {
+		cool = time.Minute
+	}
+	bucket := now.Unix() / int64(cool.Seconds())
+	dedupe := fmt.Sprintf("%s:%s:provider_error:%d", acct.ProviderID, acct.ID, bucket)
 	payload, _ := json.Marshal(map[string]any{"error": redactError(err)})
 	e.enqueueNotification(ctx, "provider_error", acct, "", dedupe, payload)
 }

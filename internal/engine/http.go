@@ -15,21 +15,23 @@ type httpRequest = http.Request
 type httpResponse = http.Response
 
 var (
-	clientOnce sync.Once
-	client     *http.Client
+	clientMu sync.Mutex
+	clients  = map[time.Duration]*http.Client{}
 )
 
-// sharedHTTPClient returns the process-wide provider client (bounded pool,
-// header timeout) so adapters never build a client per fetch.
-func sharedHTTPClient() *http.Client {
-	clientOnce.Do(func() {
-		client = httpx.NewClient(30 * time.Second)
-	})
-	return client
-}
-
-// SetHTTPClient overrides the shared client (tests).
-func SetHTTPClient(c *http.Client) {
-	clientOnce.Do(func() {})
-	client = c
+// sharedHTTPClient returns the process-wide provider client for one timeout
+// (bounded pool, header timeout) so adapters never build a client per fetch
+// and engines with the same configured timeout reuse connections.
+func sharedHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	clientMu.Lock()
+	defer clientMu.Unlock()
+	if c, ok := clients[timeout]; ok {
+		return c
+	}
+	c := httpx.NewClient(timeout)
+	clients[timeout] = c
+	return c
 }

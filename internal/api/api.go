@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net"
@@ -23,29 +25,41 @@ import (
 
 // Server serves the REST API.
 type Server struct {
-	cfg   *config.Config
-	eng   *engine.Engine
-	log   *slog.Logger
-	mux   *http.ServeMux
-	limit *rateLimiter
+	cfg            *config.Config
+	eng            *engine.Engine
+	log            *slog.Logger
+	mux            *http.ServeMux
+	limit          *rateLimiter
+	trustedProxies []*net.IPNet
 }
 
 // New builds an API server.
 func New(cfg *config.Config, eng *engine.Engine, log *slog.Logger) *Server {
 	s := &Server{
-		cfg:   cfg,
-		eng:   eng,
-		log:   log,
-		mux:   http.NewServeMux(),
-		limit: newRateLimiter(cfg.API.RateLimitPerMin, time.Minute),
+		cfg:            cfg,
+		eng:            eng,
+		log:            log,
+		mux:            http.NewServeMux(),
+		limit:          newRateLimiter(cfg.API.RateLimitPerMin, time.Minute),
+		trustedProxies: parseCIDRs(cfg.API.TrustedProxies),
 	}
 	s.routes()
 	return s
 }
 
+func parseCIDRs(raw []string) []*net.IPNet {
+	var nets []*net.IPNet
+	for _, cidr := range raw {
+		if _, n, err := net.ParseCIDR(strings.TrimSpace(cidr)); err == nil {
+			nets = append(nets, n)
+		}
+	}
+	return nets
+}
+
 // Handler returns the root handler with middleware applied.
 func (s *Server) Handler() http.Handler {
-	return s.recoverer(s.limit.wrap(s.auth(s.mux)))
+	return s.recoverer(s.limit.wrap(s.auth(s.mux), s.clientIP))
 }
 
 func (s *Server) routes() {
@@ -53,7 +67,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/status", s.handleStatus)
 	s.mux.HandleFunc("GET /api/v1/providers", s.handleProviders)
 	s.mux.HandleFunc("GET /api/v1/accounts", s.handleAccounts)
-	s.mux.HandleFunc("GET /api/v1/accounts/{id}", s.handleAccount)
+	s.mux.HandleFunc("GET /api/v1/accounts/{id...}", s.handleAccount)
 	s.mux.HandleFunc("POST /api/v1/refresh", s.handleRefresh)
 }
 
@@ -104,9 +118,31 @@ func bearer(r *http.Request) string {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	pendingSchedules, _ := s.eng.DB().PendingScheduleCount(ctx)
-	pendingNotifs, _ := s.eng.DB().PendingNotificationCount(ctx)
-	version, _ := s.eng.DB().SchemaVersion(ctx)
+	var dbErr error
+	pendingSchedules, err := s.eng.DB().PendingScheduleCount(ctx)
+	if err != nil {
+		dbErr = err
+	}
+	pendingNotifs, err := s.eng.DB().PendingNotificationCount(ctx)
+	if err != nil && dbErr == nil {
+		dbErr = err
+	}
+	version, err := s.eng.DB().SchemaVersion(ctx)
+	if err != nil && dbErr == nil {
+		dbErr = err
+	}
+	if dbErr != nil {
+		s.log.Error("health database check failed", "err", dbErr)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"status":  "error",
+			"time":    s.eng.Now(),
+			"version": Version,
+			"database": map[string]any{
+				"error": s.sanitizeDBError(dbErr),
+			},
+		})
+		return
+	}
 	resp := map[string]any{
 		"status":  "ok",
 		"time":    s.eng.Now(),
@@ -312,20 +348,16 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 // handleAccount resolves `:id` as account ID, provider/account, or
 // provider:account. It returns 404 for unknown and 409 when ambiguous.
 func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
-	raw := r.PathValue("id")
+	raw := strings.TrimPrefix(r.PathValue("id"), "/")
 	views, err := s.buildViews(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "database_error", "could not read accounts")
 		return
 	}
 	var matches []AccountView
-	sep := "/"
-	if !strings.Contains(raw, "/") && strings.Contains(raw, ":") {
-		sep = ":"
-	}
-	if parts := strings.SplitN(raw, sep, 2); len(parts) == 2 {
+	if provider, account, ok := splitProviderAccount(raw); ok {
 		for _, v := range views {
-			if v.ProviderID == parts[0] && v.AccountID == parts[1] {
+			if v.ProviderID == provider && v.AccountID == account {
 				matches = append(matches, v)
 			}
 		}
@@ -351,8 +383,9 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		Provider string `json:"provider"`
 		Account  string `json:"account"`
 	}
-	if r.ContentLength > 0 {
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+	if r.Body != nil {
+		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req)
+		if err != nil && !errors.Is(err, io.EOF) {
 			writeError(w, http.StatusBadRequest, "invalid_body", "invalid JSON body")
 			return
 		}
@@ -362,6 +395,11 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Account == "" {
 		req.Account = r.URL.Query().Get("account")
+	}
+	if req.Provider == "" {
+		if provider, account, ok := splitProviderAccount(req.Account); ok {
+			req.Provider, req.Account = provider, account
+		}
 	}
 
 	targets := s.eng.Config().EnabledAccounts()
@@ -388,14 +426,29 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		OK         bool   `json:"ok"`
 		Error      string `json:"error,omitempty"`
 	}
+	timeout := s.cfg.API.WriteTimeout - 2*time.Second
+	if timeout < 5*time.Second {
+		timeout = 5 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
 	out := make([]result, 0, len(targets))
+	timedOut := false
 	for _, acct := range targets {
-		res := s.eng.RefreshAccount(r.Context(), acct)
+		if ctx.Err() != nil {
+			timedOut = true
+			break
+		}
+		res := s.eng.RefreshAccount(ctx, acct)
 		item := result{ProviderID: acct.ProviderID, AccountID: acct.ID, OK: res.Err == nil}
 		if res.Err != nil {
 			item.Error = res.Err.Error()
 		}
 		out = append(out, item)
+	}
+	if timedOut || ctx.Err() != nil {
+		writeJSON(w, http.StatusGatewayTimeout, map[string]any{"refreshed": out, "timed_out": true})
+		return
 	}
 	status := http.StatusOK
 	for _, r := range out {
@@ -431,13 +484,34 @@ func nonEmpty(v, def string) string {
 	return v
 }
 
+// sanitizeDBError renders a store error without disclosing filesystem paths.
+func (s *Server) sanitizeDBError(err error) string {
+	msg := err.Error()
+	if s.cfg != nil && s.cfg.DatabasePath != "" {
+		msg = strings.ReplaceAll(msg, s.cfg.DatabasePath, "<database>")
+	}
+	return msg
+}
+
+// splitProviderAccount splits `provider/account` or `provider:account`.
+func splitProviderAccount(raw string) (string, string, bool) {
+	sep := "/"
+	if !strings.Contains(raw, "/") && strings.Contains(raw, ":") {
+		sep = ":"
+	}
+	parts := strings.SplitN(raw, sep, 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
+}
+
 // rateLimiter is a tiny token bucket keyed by client IP.
 type rateLimiter struct {
 	perMinute int
 	window    time.Duration
 	mu        sync.Mutex
 	buckets   map[string]*bucket
-	lastSweep time.Time
 }
 
 type bucket struct {
@@ -449,12 +523,12 @@ func newRateLimiter(perMinute int, window time.Duration) *rateLimiter {
 	return &rateLimiter{perMinute: perMinute, window: window, buckets: map[string]*bucket{}}
 }
 
-func (l *rateLimiter) wrap(next http.Handler) http.Handler {
+func (l *rateLimiter) wrap(next http.Handler, key func(*http.Request) string) http.Handler {
 	if l.perMinute <= 0 {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !l.allow(clientIP(r)) {
+		if !l.allow(key(r)) {
 			w.Header().Set("Retry-After", strconv.Itoa(int(l.window.Seconds())))
 			writeError(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
 			return
@@ -467,14 +541,13 @@ func (l *rateLimiter) allow(key string) bool {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if now.Sub(l.lastSweep) > l.window {
+	if len(l.buckets) > 4096 {
 		for k, b := range l.buckets {
 			if now.After(b.reset) {
 				delete(l.buckets, k)
 			}
 		}
-		l.lastSweep = now
-		if len(l.buckets) > 10000 {
+		if len(l.buckets) > 8192 {
 			l.buckets = map[string]*bucket{}
 		}
 	}
@@ -490,16 +563,44 @@ func (l *rateLimiter) allow(key string) bool {
 	return true
 }
 
-func clientIP(r *http.Request) string {
-	// Trust X-Forwarded-For only for its leftmost hop when behind a proxy; the
-	// API key still gates access, so this merely prevents one client starving
-	// others.
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if i := strings.IndexByte(xff, ','); i > 0 {
-			return strings.TrimSpace(xff[:i])
-		}
-		return strings.TrimSpace(xff)
+// clientIP returns the rate-limit key for r. X-Forwarded-For is honored only
+// when the direct peer is a configured trusted proxy; the header is walked
+// right-to-left, skipping trusted hops, to find the first untrusted address.
+func (s *Server) clientIP(r *http.Request) string {
+	host := remoteHost(r)
+	peer := net.ParseIP(host)
+	if peer == nil || !s.isTrustedProxy(peer) {
+		return host
 	}
+	xff := r.Header.Get("X-Forwarded-For")
+	if xff == "" {
+		return host
+	}
+	parts := strings.Split(xff, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		cand := strings.TrimSpace(parts[i])
+		ip := net.ParseIP(cand)
+		if ip == nil {
+			return host
+		}
+		if s.isTrustedProxy(ip) {
+			continue
+		}
+		return ip.String()
+	}
+	return host
+}
+
+func (s *Server) isTrustedProxy(ip net.IP) bool {
+	for _, n := range s.trustedProxies {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func remoteHost(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr

@@ -15,11 +15,14 @@ and is never returned by any endpoint. Requests without a valid key get `401`
 with a `WWW-Authenticate` header.
 
 `/api/v1/health` is public when `API_HEALTH_PUBLIC=true`; it exposes no account,
-quota or credential data.
+quota or credential data. It returns `503` with `"status": "error"` when the
+local database cannot be read, so the container healthcheck fails with it.
 
-Rate limiting is per client IP, using the leftmost `X-Forwarded-For` entry when
-present, capped by `API_RATE_LIMIT_PER_MIN`. Exceeding it returns `429` with a
-`Retry-After` header.
+Rate limiting is per client IP, capped by `API_RATE_LIMIT_PER_MIN`. Exceeding it
+returns `429` with a `Retry-After` header. `X-Forwarded-For` is only consulted
+when the direct peer is listed in `API_TRUSTED_PROXIES`; the first untrusted hop
+is used as the client address, so a spoofed header from an untrusted peer cannot
+create fresh buckets.
 
 ## Endpoints
 
@@ -44,8 +47,11 @@ qualified form.
 { "provider": "zai", "account": "personal" }
 ```
 
-Both are optional; omitting them refreshes every enabled account. The response
-reports per-account success:
+Both are optional; omitting them refreshes every enabled account. `account` also
+accepts the qualified `provider/account` or `provider:account` form. The request
+is bounded to the API write timeout minus a small margin; if that expires the
+response is `504` with `"timed_out": true` and the accounts completed so far.
+The response reports per-account success:
 
 ```json
 { "refreshed": [ { "provider_id": "zai", "account_id": "personal", "ok": true } ] }
@@ -162,6 +168,8 @@ string.
 | `ambiguous` | 409 | account ID exists under several providers |
 | `invalid_body` | 400 | malformed JSON in the refresh request |
 | `rate_limited` | 429 | per-IP budget exhausted |
+| `unavailable` | 503 | database unreadable (health only) |
+| `timeout` | 504 | refresh exceeded the API write budget |
 | `database_error` | 500 | local read failure |
 | `internal_error` | 500 | unexpected failure |
 

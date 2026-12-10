@@ -7,12 +7,18 @@ The bot uses long polling, so no inbound webhook or public port is needed.
 1. Create a bot with @BotFather and copy the token into `TELEGRAM_BOT_TOKEN`.
 2. Send any message to the bot, then read your numeric IDs from
    `https://api.telegram.org/bot<token>/getUpdates`.
-3. Put them in `TELEGRAM_ALLOWED_USER_IDS` and `TELEGRAM_ALLOWED_CHAT_IDS`.
+3. Put them in `TELEGRAM_ALLOWED_USER_IDS` (optional) and
+   `TELEGRAM_ALLOWED_CHAT_IDS` (required when enabled).
    Chat IDs are also the delivery targets for notifications.
 
-Both allowlists are enforced. The sender's user ID must be allowed, and when chat
-IDs are configured the chat must be allowed too. A rejected sender gets no data —
-at most a bare rejection inside a chat that is already allowlisted.
+Both allowlists are enforced when configured. An empty user list allows any
+sender in an allowlisted chat; an empty chat list allows any listed user in any
+chat. When the bot is enabled the chat list must be non-empty because it is also
+the delivery target for notifications. A rejected sender gets no data — at most
+a bare rejection inside a chat that is already allowlisted.
+
+Only messages that start with `/` are treated as commands; ordinary group
+chatter is ignored silently.
 
 ## Commands
 
@@ -30,7 +36,8 @@ at most a bare rejection inside a chat that is already allowlisted.
 providers in canonical order.
 
 `/refresh` respects a 60-second per-account cooldown, so it cannot be used to
-hammer a provider.
+hammer a provider. It runs asynchronously: the poll loop keeps handling other
+chats and commands while the provider fetches complete, then posts the result.
 
 The command menu is published to Telegram at startup from the same table that
 generates `/help`, so the two cannot drift. Registration is scoped to each
@@ -176,7 +183,7 @@ and the age of the last fetch, rather than being hidden or presented as current.
 | Symptom | Cause | Action |
 |---|---|---|
 | no reply at all | sender or chat not allowlisted | check both allowlists and the bot log |
-| bare "Not authorized" | user ID not allowlisted | add the ID |
+| bare "Not authorized" | sender or chat not allowlisted | add the user or chat ID |
 | `/status` empty | no account has been fetched yet | check `/health` and the log |
 | values marked stale | recent fetches failing | check provider credentials |
 | notifications not arriving | delivery failing | inspect `pending_notifications` in `/health` |

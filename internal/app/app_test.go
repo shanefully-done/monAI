@@ -11,11 +11,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"monAI/internal/app"
 	"monAI/internal/config"
+	"monAI/internal/model"
+	"monAI/internal/store"
 )
 
 // fakeZai serves a Z.ai-compatible quota payload and counts requests.
@@ -86,7 +89,14 @@ func waitReady(t *testing.T, a *app.App, timeout time.Duration) {
 	select {
 	case <-a.Ready():
 	case <-time.After(timeout):
-		t.Fatal("application did not become ready")
+		t.Fatal("application did not start serving")
+	}
+	// Serving comes first; wait for the startup refresh before asserting on
+	// reconciled data.
+	select {
+	case <-a.Refreshed():
+	case <-time.After(timeout):
+		t.Fatal("startup refresh did not complete")
 	}
 }
 
@@ -251,6 +261,246 @@ func TestHealthEndpointIsHonest(t *testing.T) {
 	}
 	cancel()
 	<-ch
+}
+
+// TestHealthAnswersDuringSlowStartupRefresh proves the API listener comes up
+// before the startup refresh, so a blocked provider cannot keep health closed.
+func TestHealthAnswersDuringSlowStartupRefresh(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/monitor/usage/quota/limit" {
+			http.NotFound(w, r)
+			return
+		}
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		reset := time.Now().Add(2 * time.Hour).UnixMilli()
+		fmt.Fprintf(w, `{"code":200,"msg":"ok","data":{"level":"pro","limits":[
+			{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":42,"nextResetTime":%d}]},"success":true}`, reset)
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := testConfig(t, t.TempDir()+"/slow.db", srv.URL, freePort(t))
+	cfg.HTTPTimeout = 30 * time.Second
+	application, err := app.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := make(chan error, 1)
+	go func() { ch <- application.Run(ctx) }()
+
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("startup refresh never issued a provider request")
+	}
+
+	// The refresh is still blocked here; health must already answer.
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://127.0.0.1:" + strconv.Itoa(cfg.API.Port) + "/api/v1/health")
+	if err != nil {
+		t.Fatalf("health during startup refresh: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("health status during startup = %d", resp.StatusCode)
+	}
+	var body map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body["status"] != "ok" {
+		t.Fatalf("health body during startup = %v", body)
+	}
+
+	close(release)
+	cancel()
+	select {
+	case err := <-ch:
+		if err != nil {
+			t.Fatalf("shutdown error: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("shutdown hung")
+	}
+}
+
+// TestRunFailsWhenListenerUnavailable proves Run surfaces a failure to start
+// serving (non-zero exit for the process).
+func TestRunFailsWhenListenerUnavailable(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	cfg := testConfig(t, t.TempDir()+"/conflict.db", "http://127.0.0.1:1", port)
+	application, err := app.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = application.Run(context.Background())
+	if err == nil {
+		t.Fatal("expected Run to fail when the API port is already taken")
+	}
+	if !containsAny(err.Error(), "listen", strconv.Itoa(port)) {
+		t.Fatalf("error does not identify the listener failure: %v", err)
+	}
+}
+
+// TestPrunesOldDataAtStartup proves retention runs once at startup.
+func TestPrunesOldDataAtStartup(t *testing.T) {
+	var calls int
+	srv := fakeZai(t, &calls)
+	cfg := testConfig(t, t.TempDir()+"/retention.db", srv.URL, freePort(t))
+	application, err := app.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := &model.Snapshot{
+		ProviderID: "zai", AccountID: "personal",
+		FetchedAt: time.Now().Add(-45 * 24 * time.Hour),
+	}
+	if _, err := application.DB().SaveSnapshot(context.Background(), old); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := make(chan error, 1)
+	go func() { ch <- application.Run(ctx) }()
+	waitReady(t, application, 20*time.Second)
+
+	cutoff := application.Engine().Now().Add(-30 * 24 * time.Hour).Unix()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var n int
+		if err := application.DB().SQL().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM snapshots WHERE fetched_at < ?`, cutoff).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d snapshots older than the retention window were not pruned", n)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	cancel()
+	select {
+	case err := <-ch:
+		if err != nil {
+			t.Fatalf("shutdown error: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("shutdown hung")
+	}
+}
+
+// TestStalledTelegramSendDoesNotBlockScheduler proves notification delivery
+// runs independently of the scheduler loop.
+func TestStalledTelegramSendDoesNotBlockScheduler(t *testing.T) {
+	var calls int
+	zaiSrv := fakeZai(t, &calls)
+
+	sendStarted := make(chan struct{}, 1)
+	release := make(chan struct{})
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getUpdates"):
+			time.Sleep(200 * time.Millisecond)
+			_, _ = io.WriteString(w, `{"ok":true,"result":[]}`)
+		case strings.HasSuffix(r.URL.Path, "/getMe"):
+			_, _ = io.WriteString(w, `{"ok":true,"result":"testbot"}`)
+		case strings.HasSuffix(r.URL.Path, "/sendMessage"):
+			select {
+			case sendStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = io.WriteString(w, `{"ok":true,"result":{"message_id":1}}`)
+		default:
+			_, _ = io.WriteString(w, `{"ok":true,"result":true}`)
+		}
+	}))
+	t.Cleanup(tgSrv.Close)
+
+	cfg := testConfig(t, t.TempDir()+"/notif.db", zaiSrv.URL, freePort(t))
+	cfg.Telegram = config.TelegramConfig{
+		Enabled: true, BotToken: "tg-test-token",
+		AllowedChatIDs: []int64{42}, PollTimeout: time.Second, APIBase: tgSrv.URL,
+	}
+	cfg.Sched.AccountRefreshSeconds = 1
+
+	application, err := app.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := application.DB().EnqueueNotification(context.Background(), store.Notification{
+		DedupeKey: "blocked-delivery", Kind: "provider_error",
+		ProviderID: "zai", AccountID: "personal", Payload: `{"error":"boom"}`,
+	}); err != nil || !ok {
+		t.Fatalf("enqueue notification: ok=%v err=%v", ok, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- application.Run(ctx) }()
+
+	before, err := application.DB().LastSchedulerRun(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-sendStarted:
+	case <-time.After(15 * time.Second):
+		t.Fatal("notification delivery never started")
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		cur, err := application.DB().LastSchedulerRun(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cur != nil && (before == nil || cur.After(*before)) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("scheduler did not advance while the telegram send was stalled")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	close(release)
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("shutdown error: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("shutdown hung")
+	}
 }
 
 func containsAny(s string, subs ...string) bool {

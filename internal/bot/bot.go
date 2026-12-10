@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"monAI/internal/config"
 	"monAI/internal/engine"
@@ -84,7 +85,9 @@ func (b *Bot) handleUpdate(ctx context.Context, u telegram.Update) {
 	chatID := u.Message.Chat.ID
 	userID := u.Message.From.ID
 	text := strings.TrimSpace(u.Message.Text)
-	if text == "" {
+	// Ordinary conversation is not a command. Only slash-prefixed text is
+	// answered, so the bot stays silent in group chats.
+	if !strings.HasPrefix(text, "/") {
 		return
 	}
 
@@ -96,7 +99,28 @@ func (b *Bot) handleUpdate(ctx context.Context, u telegram.Update) {
 		}
 		return
 	}
-	reply := b.HandleCommand(ctx, text)
+	// A manual refresh talks to every provider and can take minutes; running it
+	// inline would stall the long-poll loop, so it gets its own goroutine and
+	// outlives the update while still honoring a hard deadline.
+	if commandName(text) == "refresh" {
+		go b.refreshAsync(ctx, chatID, text)
+		return
+	}
+	b.sendReply(ctx, chatID, b.HandleCommand(ctx, text))
+}
+
+// refreshAsync runs a manual refresh outside the polling loop and replies when
+// it finishes. WithoutCancel keeps the update's context cancellation from
+// aborting a refresh already in progress; the 2-minute timeout still bounds it.
+func (b *Bot) refreshAsync(ctx context.Context, chatID int64, text string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	defer cancel()
+	b.sendReply(ctx, chatID, b.HandleCommand(ctx, text))
+}
+
+// sendReply splits a rendered reply into Telegram-sized chunks. HandleCommand
+// is the only place that formats commands; this only delivers its output.
+func (b *Bot) sendReply(ctx context.Context, chatID int64, reply string) {
 	if reply == "" {
 		return
 	}
@@ -131,16 +155,31 @@ func (b *Bot) userAllowed(userID int64) bool {
 	return false
 }
 
-// authorize enforces both allowlists. A sender is authorized when their user
-// ID is allowlisted and (if chat IDs are configured) the chat is allowlisted.
+// authorize enforces both allowlists. An empty list imposes no restriction, so
+// chat-only and user-only deployments both work; when both are configured a
+// sender must satisfy each.
 func (b *Bot) authorize(chatID, userID int64) (string, bool) {
-	if !b.userAllowed(userID) {
+	if len(b.cfg.Telegram.AllowedUserIDs) > 0 && !b.userAllowed(userID) {
 		return "user id not allowlisted", false
 	}
 	if len(b.cfg.Telegram.AllowedChatIDs) > 0 && !b.chatAllowed(chatID) {
 		return "chat id not allowlisted", false
 	}
 	return "", true
+}
+
+// commandName extracts the dispatch name from slash-prefixed text: lowercased,
+// without the leading slash or a /command@botname suffix.
+func commandName(text string) string {
+	fields := strings.Fields(text)
+	if len(fields) == 0 {
+		return ""
+	}
+	cmd := strings.ToLower(strings.TrimPrefix(fields[0], "/"))
+	if i := strings.IndexByte(cmd, '@'); i >= 0 {
+		cmd = cmd[:i]
+	}
+	return cmd
 }
 
 // HandleCommand executes a command string and returns the reply text (empty
@@ -150,10 +189,7 @@ func (b *Bot) HandleCommand(ctx context.Context, text string) string {
 	if len(fields) == 0 {
 		return ""
 	}
-	cmd := strings.ToLower(strings.TrimPrefix(fields[0], "/"))
-	if i := strings.IndexByte(cmd, '@'); i >= 0 {
-		cmd = cmd[:i]
-	}
+	cmd := commandName(text)
 	args := fields[1:]
 	now := b.eng.Now()
 
@@ -428,9 +464,14 @@ func sleep(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+// truncate shortens s to at most n bytes, backing off to a rune boundary so
+// multi-byte text is never split into invalid UTF-8.
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
 	}
 	return s[:n] + "…"
 }

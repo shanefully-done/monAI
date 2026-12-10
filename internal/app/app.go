@@ -47,6 +47,9 @@ type App struct {
 	cancel context.CancelFunc
 	ready  chan struct{}
 	once   sync.Once
+
+	refreshed   chan struct{}
+	refreshOnce sync.Once
 }
 
 // New builds the application. It does not start network activity yet.
@@ -139,11 +142,14 @@ func New(cfg *config.Config) (*App, error) {
 		bot:    bot.New(cfg, eng, tg, log),
 		apiSrv: api.New(cfg, eng, log),
 		ready:  make(chan struct{}),
+
+		refreshed: make(chan struct{}),
 	}
 	return a, nil
 }
 
-// Ready is closed once the startup refresh has completed.
+// Ready is closed once the API listener is serving, before the startup
+// refresh runs.
 func (a *App) Ready() <-chan struct{} { return a.ready }
 
 // Engine exposes the engine (tests).
@@ -153,6 +159,12 @@ func (a *App) Engine() *engine.Engine { return a.eng }
 func (a *App) DB() *store.DB { return a.db }
 
 func (a *App) closeReady() { a.once.Do(func() { close(a.ready) }) }
+
+// Refreshed is closed once the startup refresh and schedule reconciliation
+// have completed (tests).
+func (a *App) Refreshed() <-chan struct{} { return a.refreshed }
+
+func (a *App) closeRefreshed() { a.refreshOnce.Do(func() { close(a.refreshed) }) }
 
 // Run performs startup reconciliation and blocks until ctx is canceled or a
 // fatal error occurs, then shuts down gracefully.
@@ -175,10 +187,8 @@ func (a *App) Run(ctx context.Context) error {
 	a.log.Info("starting", "providers", len(a.cfg.Providers), "accounts", len(a.cfg.EnabledAccounts()),
 		"database", a.db.Path(), "api", net.JoinHostPort(a.cfg.API.Host, strconv.Itoa(a.cfg.API.Port)))
 
-	// Startup reconciliation: fetch everything once, then rebuild schedules.
-	a.startupRefresh(ctx)
-
-	// HTTP server.
+	// HTTP server: listen and serve before the startup refresh so a slow
+	// provider never keeps the health endpoint closed.
 	addr := net.JoinHostPort(a.cfg.API.Host, strconv.Itoa(a.cfg.API.Port))
 	a.http = &http.Server{
 		Addr:              addr,
@@ -194,17 +204,24 @@ func (a *App) Run(ctx context.Context) error {
 		a.db.Close()
 		return fmt.Errorf("listen %s: %w", addr, err)
 	}
+	serveErr := make(chan error, 1)
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
 		a.log.Info("api listening", "addr", addr)
 		if err := a.http.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			a.log.Error("api server failed", "err", err)
+			serveErr <- err
 			cancel()
 		}
 	}()
 	a.closeReady()
 
+	// Startup reconciliation: fetch everything once, then rebuild schedules.
+	a.startupRefresh(ctx)
+
+	// Bot, scheduler/refresh, notifications, and retention run as independent
+	// goroutines so a stalled Telegram send cannot delay scheduled work.
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
@@ -219,7 +236,27 @@ func (a *App) Run(ctx context.Context) error {
 		a.loop(ctx)
 	}()
 
+	notifCtx, cancelNotif := context.WithCancel(ctx)
+	defer cancelNotif()
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		a.notifyLoop(notifCtx)
+	}()
+
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		a.pruneLoop(ctx)
+	}()
+
 	<-ctx.Done()
+	var serveFailure error
+	select {
+	case err := <-serveErr:
+		serveFailure = fmt.Errorf("api server: %w", err)
+	default:
+	}
 	a.log.Info("shutting down")
 	shutdownCtx, c := context.WithTimeout(context.Background(), 15*time.Second)
 	defer c()
@@ -231,12 +268,14 @@ func (a *App) Run(ctx context.Context) error {
 		a.log.Error("database close failed", "err", err)
 	}
 	a.log.Info("stopped")
-	return nil
+	return serveFailure
 }
 
 // startupRefresh fetches every enabled account once (isolated failures) and
 // reconstructs schedules from persisted state.
 func (a *App) startupRefresh(ctx context.Context) {
+	defer a.closeRefreshed()
+
 	accounts := a.cfg.EnabledAccounts()
 	a.log.Info("startup refresh", "accounts", len(accounts))
 	sem := make(chan struct{}, 4)
@@ -277,14 +316,13 @@ func (a *App) startupRefresh(ctx context.Context) {
 	}
 }
 
-// loop is the single event loop: it sleeps until the next scheduled work and
-// otherwise runs periodic account refreshes. No busy polling.
+// loop is the single scheduler event loop: it sleeps until the next scheduled
+// work and otherwise runs periodic account refreshes. No busy polling.
 func (a *App) loop(ctx context.Context) {
 	refreshInterval := time.Duration(a.cfg.Sched.AccountRefreshSeconds) * time.Second
-	notifyInterval := 5 * time.Second
 	nextRefresh := a.eng.Now().Add(refreshInterval)
 
-	ticker := time.NewTicker(notifyInterval)
+	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
 	for {
@@ -292,11 +330,6 @@ func (a *App) loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-		}
-
-		// Notifications first: cheap, local, and should not wait on fetches.
-		if _, err := a.notif.RunDue(ctx); err != nil {
-			a.log.Error("notification pass failed", "err", err)
 		}
 
 		now := a.eng.Now()
@@ -308,6 +341,56 @@ func (a *App) loop(ctx context.Context) {
 			nextRefresh = a.eng.Now().Add(refreshInterval)
 		}
 	}
+}
+
+// notifyLoop delivers due notifications on its own ticker so a stalled
+// Telegram send cannot delay the scheduler or refreshes.
+func (a *App) notifyLoop(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if _, err := a.notif.RunDue(ctx); err != nil {
+			a.log.Error("notification pass failed", "err", err)
+		}
+	}
+}
+
+// retentionWindow is how much historical data the database keeps.
+const retentionWindow = 30 * 24 * time.Hour
+
+// pruneLoop deletes data older than retentionWindow once at startup and then
+// every 24h.
+func (a *App) pruneLoop(ctx context.Context) {
+	a.pruneOnce(ctx)
+
+	ticker := time.NewTicker(24 * time.Hour)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		a.pruneOnce(ctx)
+	}
+}
+
+func (a *App) pruneOnce(ctx context.Context) {
+	cutoff := a.eng.Now().Add(-retentionWindow)
+	res, err := a.db.Prune(ctx, cutoff)
+	if err != nil {
+		a.log.Error("prune failed", "cutoff", cutoff, "err", err)
+		return
+	}
+	a.log.Debug("pruned old data", "cutoff", cutoff,
+		"snapshots", res.Snapshots, "notifications", res.Notifications, "schedules", res.Schedules)
 }
 
 func (a *App) refreshAll(ctx context.Context) {

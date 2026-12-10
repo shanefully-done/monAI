@@ -109,15 +109,21 @@ func DoWithRetry(ctx context.Context, client *http.Client, build func() (*http.R
 	}
 	start := time.Now()
 	var lastErr error
+	// retryAfterWaited suppresses the exponential backoff on the next iteration
+	// when the previous response already asked us to wait.
+	retryAfterWaited := false
 	for attempt := 0; attempt < p.Attempts; attempt++ {
 		if attempt > 0 {
-			delay := backoff(p.BaseDelay, p.MaxDelay, attempt)
-			if p.MaxElapsed > 0 && time.Since(start)+delay > p.MaxElapsed {
-				break
+			if !retryAfterWaited {
+				delay := backoff(p.BaseDelay, p.MaxDelay, attempt)
+				if p.MaxElapsed > 0 && time.Since(start)+delay > p.MaxElapsed {
+					break
+				}
+				if err := sleepCtx(ctx, delay); err != nil {
+					return nil, err
+				}
 			}
-			if err := sleepCtx(ctx, delay); err != nil {
-				return nil, err
-			}
+			retryAfterWaited = false
 		}
 		req, err := build()
 		if err != nil {
@@ -141,12 +147,18 @@ func DoWithRetry(ctx context.Context, client *http.Client, build func() (*http.R
 		if !se.Retryable() {
 			return nil, se
 		}
-		if ra := retryAfter(resp.Header.Get("Retry-After"), time.Now()); ra > 0 {
-			if p.MaxElapsed > 0 && time.Since(start)+ra > p.MaxElapsed {
-				break
-			}
-			if err := sleepCtx(ctx, ra); err != nil {
-				return nil, err
+		// Only wait when another attempt is actually coming; sleeping after the
+		// last attempt wastes the caller's deadline and turns a 429 into a
+		// context error instead of a StatusError.
+		if attempt+1 < p.Attempts {
+			if ra := retryAfter(resp.Header.Get("Retry-After"), time.Now()); ra > 0 {
+				if p.MaxElapsed > 0 && time.Since(start)+ra > p.MaxElapsed {
+					break
+				}
+				if err := sleepCtx(ctx, ra); err != nil {
+					return nil, err
+				}
+				retryAfterWaited = true
 			}
 		}
 	}

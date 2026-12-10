@@ -14,6 +14,7 @@ import (
 
 	"monAI/internal/engine"
 	"monAI/internal/model"
+	"monAI/internal/store"
 	"monAI/internal/telegram"
 )
 
@@ -291,5 +292,142 @@ func TestPerTypeLowThresholds(t *testing.T) {
 	}
 	if len(alerts) != 1 || alerts[0] != "weekly" {
 		t.Fatalf("override should alert only the weekly window, got %v", alerts)
+	}
+}
+
+// TestRunDueWithoutChatsLeavesRowsPending is defense in depth for a
+// configuration with no chat targets: nothing may be delivered or marked.
+func TestRunDueWithoutChatsLeavesRowsPending(t *testing.T) {
+	h := newHarness(t, 1)
+	acct := h.cfg.EnabledAccounts()[0]
+	reset1 := h.now.Add(2 * time.Hour)
+	h.setReply(func(int) (*model.Snapshot, error) { return snapshot("acct1", "five_hour", 5, reset1, h.now), nil })
+	h.eng.RefreshAccount(context.Background(), acct)
+	h.advance(3 * time.Hour)
+	reset2 := h.now.Add(5 * time.Hour)
+	h.setReply(func(int) (*model.Snapshot, error) { return snapshot("acct1", "five_hour", 100, reset2, h.now), nil })
+	h.eng.RefreshAccount(context.Background(), acct)
+	if n := h.enqueueCount(t, "reset"); n != 1 {
+		t.Fatalf("want 1 pending reset, got %d", n)
+	}
+	srv, texts := captureServer(t)
+	notifier := engine.NewNotifier(h.eng, telegram.New("t", srv.URL, 5*time.Second), nil)
+	for range 2 {
+		if n, err := notifier.RunDue(context.Background()); err != nil || n != 0 {
+			t.Fatalf("no-chat pass: delivered=%d err=%v", n, err)
+		}
+	}
+	if n, err := h.db.PendingNotificationCount(context.Background()); err != nil || n != 1 {
+		t.Fatalf("row must stay pending: count=%d err=%v", n, err)
+	}
+	if got := texts(); len(got) != 0 {
+		t.Fatalf("no chats configured but %d messages were sent: %v", len(got), got)
+	}
+}
+
+// TestAlertRendersDetectionPercentageAfterRecovery proves a retried alert
+// reports the quota observed at detection, not the recovered live value.
+func TestAlertRendersDetectionPercentageAfterRecovery(t *testing.T) {
+	h := newHarness(t, 1)
+	acct := h.cfg.EnabledAccounts()[0]
+	reset := h.now.Add(2 * time.Hour)
+	h.setReply(func(int) (*model.Snapshot, error) { return snapshot("acct1", "five_hour", 50, reset, h.now), nil })
+	h.eng.RefreshAccount(context.Background(), acct)
+	h.advance(time.Minute)
+	h.setReply(func(int) (*model.Snapshot, error) { return snapshot("acct1", "five_hour", 0, reset, h.now), nil })
+	h.eng.RefreshAccount(context.Background(), acct)
+	h.advance(time.Minute)
+	h.setReply(func(int) (*model.Snapshot, error) { return snapshot("acct1", "five_hour", 100, reset, h.now), nil })
+	h.eng.RefreshAccount(context.Background(), acct)
+
+	var target store.Notification
+	for _, notif := range h.pendingNotifications(t) {
+		if notif.Kind == "exhausted" {
+			target = notif
+			break
+		}
+	}
+	if target.ID == 0 {
+		t.Fatal("no exhausted notification queued")
+	}
+	notifier := engine.NewNotifier(h.eng, nil, []int64{1})
+	msg, err := engine.RenderForTest(notifier, context.Background(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !contains(msg, "0%") || !contains(msg, "5-hour") {
+		t.Fatalf("detection percentage missing from alert:\n%s", msg)
+	}
+	if contains(msg, "100%") {
+		t.Fatalf("alert showed the recovered live value:\n%s", msg)
+	}
+}
+
+// TestDeliveryAttemptsAbandonedAfterCap covers the retry cap: a send that keeps
+// failing is abandoned instead of rescheduled forever.
+func TestDeliveryAttemptsAbandonedAfterCap(t *testing.T) {
+	h := newHarness(t, 1)
+	acct := h.cfg.EnabledAccounts()[0]
+	reset1 := h.now.Add(2 * time.Hour)
+	h.setReply(func(int) (*model.Snapshot, error) { return snapshot("acct1", "five_hour", 5, reset1, h.now), nil })
+	h.eng.RefreshAccount(context.Background(), acct)
+	h.advance(3 * time.Hour)
+	reset2 := h.now.Add(5 * time.Hour)
+	h.setReply(func(int) (*model.Snapshot, error) { return snapshot("acct1", "five_hour", 100, reset2, h.now), nil })
+	h.eng.RefreshAccount(context.Background(), acct)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+	if _, err := h.db.SQL().ExecContext(context.Background(),
+		`UPDATE notifications SET attempts = 9, next_attempt_at = 0`); err != nil {
+		t.Fatal(err)
+	}
+	notifier := engine.NewNotifier(h.eng, telegram.New("t", srv.URL, 2*time.Second), []int64{1})
+	if n, err := notifier.RunDue(context.Background()); err != nil || n != 0 {
+		t.Fatalf("capped pass: delivered=%d err=%v", n, err)
+	}
+	var state string
+	if err := h.db.SQL().QueryRowContext(context.Background(),
+		`SELECT state FROM notifications WHERE kind = 'reset'`).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != "abandoned" {
+		t.Fatalf("want abandoned after attempt cap, got state=%q", state)
+	}
+	if n, err := h.db.PendingNotificationCount(context.Background()); err != nil || n != 0 {
+		t.Fatalf("abandoned row still pending: count=%d err=%v", n, err)
+	}
+}
+
+// TestRenderFailureAbandonsAfterThreeAttempts keeps permanent render failures
+// from being rescheduled forever.
+func TestRenderFailureAbandonsAfterThreeAttempts(t *testing.T) {
+	h := newHarness(t, 1)
+	ok, err := h.db.EnqueueNotification(context.Background(), store.Notification{
+		DedupeKey: "unrenderable", Kind: "low_quota", ProviderID: "fake", AccountID: "acct1",
+		QuotaID: "five_hour", Payload: `{"remaining_percent":0}`,
+	})
+	if err != nil || !ok {
+		t.Fatalf("enqueue: ok=%v err=%v", ok, err)
+	}
+	// No snapshot exists for the account, so rendering fails permanently.
+	if _, err := h.db.SQL().ExecContext(context.Background(),
+		`UPDATE notifications SET attempts = 2`); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := captureServer(t)
+	notifier := engine.NewNotifier(h.eng, telegram.New("t", srv.URL, 2*time.Second), []int64{1})
+	if n, err := notifier.RunDue(context.Background()); err != nil || n != 0 {
+		t.Fatalf("render-failure pass: delivered=%d err=%v", n, err)
+	}
+	var state string
+	if err := h.db.SQL().QueryRowContext(context.Background(),
+		`SELECT state FROM notifications WHERE dedupe_key = 'unrenderable'`).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != "abandoned" {
+		t.Fatalf("want abandoned after 3 render attempts, got state=%q", state)
 	}
 }
