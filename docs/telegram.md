@@ -52,8 +52,8 @@ below the 4096-character limit without breaking an HTML tag.
 All formatting lives in `internal/render`, and commands and automated
 notifications share the same primitives, so both surfaces look alike. Providers
 always appear in this order: Codex / ChatGPT, Gemini, Claude, GLM Coding Plan,
-OpenCode Go. Timestamps use `TELEGRAM_TIMEZONE` (Asia/Seoul by default) and
-relative times are shown everywhere (`2h 31m`, `3d 3h`).
+OpenCode Go. Times are always relative (`2h 31m`, `3d 3h`, `12s ago`); no
+wall-clock timestamp or time zone appears in any reply.
 
 ### /status
 
@@ -64,7 +64,6 @@ shown as zero. A summary closes the message.
 
 ```
 📊 Subscription status
-14:31 KST
 
 ⚫ Codex / ChatGPT
 
@@ -125,7 +124,6 @@ service *Degraded*, not Down.
 
 ```
 🩺 Service health · Degraded
-14:31 KST
 
 Scheduler
 • Pending reset checks 4

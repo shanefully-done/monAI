@@ -211,7 +211,6 @@ func (b *Bot) HandleCommand(ctx context.Context, text string) string {
 func (b *Bot) Env(now time.Time) render.Env {
 	return render.Env{
 		Now:        now,
-		Loc:        b.cfg.DisplayTimezone,
 		StaleAfter: time.Duration(b.cfg.Sched.StaleAfterSeconds) * time.Second,
 		Low:        b.cfg.Alerts.LowQuotaThreshold,
 		LowByType:  b.cfg.Alerts.LowQuotaTypeThresholds,

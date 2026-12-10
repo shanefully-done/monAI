@@ -148,14 +148,11 @@ type SchedConfig struct {
 
 // Config is the full validated configuration.
 type Config struct {
-	AppEnv   string
-	LogLevel string
-	Timezone *time.Location
-	// DisplayTimezone is used for human-readable Telegram timestamps (KST by
-	// default). Quota instants stay UTC everywhere else.
-	DisplayTimezone *time.Location
-	DatabasePath    string
-	HTTPTimeout     time.Duration
+	AppEnv       string
+	LogLevel     string
+	Timezone     *time.Location
+	DatabasePath string
+	HTTPTimeout  time.Duration
 
 	API      APIConfig
 	Telegram TelegramConfig
@@ -214,14 +211,6 @@ func FromEnv(env map[string]string) (*Config, error) {
 		return nil, fmt.Errorf("config: TIMEZONE %q: unknown time zone", tz)
 	}
 	cfg.Timezone = loc
-	// Telegram messages render wall-clock times in a dedicated zone (KST by
-	// default) while logs keep TIMEZONE; quota instants remain UTC internally.
-	displayTZ := defaultStr(get("TELEGRAM_TIMEZONE"), "Asia/Seoul")
-	displayLoc, err := time.LoadLocation(displayTZ)
-	if err != nil {
-		return nil, fmt.Errorf("config: TELEGRAM_TIMEZONE %q: unknown time zone", displayTZ)
-	}
-	cfg.DisplayTimezone = displayLoc
 
 	cfg.API = APIConfig{
 		Host:            defaultStr(get("API_HOST"), "0.0.0.0"),

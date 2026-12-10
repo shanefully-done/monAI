@@ -9,21 +9,10 @@ import (
 	"monAI/internal/model"
 )
 
-var (
-	base = time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
-	kst  = mustLoc("Asia/Seoul")
-)
-
-func mustLoc(name string) *time.Location {
-	loc, err := time.LoadLocation(name)
-	if err != nil {
-		panic(err)
-	}
-	return loc
-}
+var base = time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
 
 func env(now time.Time) Env {
-	return Env{Now: now, Loc: kst, StaleAfter: 15 * time.Minute, Low: 15}
+	return Env{Now: now, StaleAfter: 15 * time.Minute, Low: 15}
 }
 
 func sample() *model.Snapshot {
@@ -139,11 +128,11 @@ func TestStatusShowsAccountsWithoutSnapshots(t *testing.T) {
 	}
 }
 
-func TestStatusUsesKSTClock(t *testing.T) {
+func TestStatusHasNoClockRow(t *testing.T) {
 	out := Status(env(base), []*model.Snapshot{sample()}, nil)
-	// 10:00 UTC is 19:00 KST.
-	if !strings.Contains(out, "19:00 KST") {
-		t.Fatalf("clock not rendered in KST:\n%s", out)
+	// The /status reply carries no timestamp row; only /health shows the clock.
+	if strings.Contains(out, "KST") || strings.Contains(out, "UTC") {
+		t.Fatalf("status must not render a clock:\n%s", out)
 	}
 }
 

@@ -159,7 +159,6 @@ func (n *Notifier) Env() render.Env {
 	cfg := n.e.cfg
 	return render.Env{
 		Now:        n.e.Now(),
-		Loc:        cfg.DisplayTimezone,
 		StaleAfter: time.Duration(cfg.Sched.StaleAfterSeconds) * time.Second,
 		Low:        cfg.Alerts.LowQuotaThreshold,
 		LowByType:  cfg.Alerts.LowQuotaTypeThresholds,

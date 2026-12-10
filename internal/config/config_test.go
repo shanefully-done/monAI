@@ -281,24 +281,13 @@ func TestValidateAccountCredentialRequirements(t *testing.T) {
 	}
 }
 
-// TestTelegramDisplayTimeAndThresholds covers the presentation knobs.
-func TestTelegramDisplayTimeAndThresholds(t *testing.T) {
+// TestPerTypeThresholds covers the per-window alert overrides.
+func TestPerTypeThresholds(t *testing.T) {
 	env := baseEnv()
+	env["ALERT_LOW_QUOTA_THRESHOLDS"] = "weekly=25,rolling=10,monthly=50"
 	cfg, err := FromEnv(env)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if got := cfg.DisplayTimezone.String(); got != "Asia/Seoul" {
-		t.Fatalf("default display timezone = %q, want Asia/Seoul", got)
-	}
-	env["TELEGRAM_TIMEZONE"] = "Asia/Tokyo"
-	env["ALERT_LOW_QUOTA_THRESHOLDS"] = "weekly=25,rolling=10,monthly=50"
-	cfg, err = FromEnv(env)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := cfg.DisplayTimezone.String(); got != "Asia/Tokyo" {
-		t.Fatalf("TELEGRAM_TIMEZONE ignored: %q", got)
 	}
 	want := map[string]float64{"weekly": 25, "rolling": 10, "monthly": 50}
 	if len(cfg.Alerts.LowQuotaTypeThresholds) != len(want) {
@@ -316,9 +305,8 @@ func TestTelegramDisplayTimeAndThresholds(t *testing.T) {
 		}
 	}
 	env["ALERT_LOW_QUOTA_THRESHOLDS"] = ""
-	env["TELEGRAM_TIMEZONE"] = "Mars/Olympus"
-	if _, err := FromEnv(env); err == nil {
-		t.Fatal("expected an error for an unknown display timezone")
+	if _, err := FromEnv(env); err != nil {
+		t.Fatal(err)
 	}
 }
 

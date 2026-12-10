@@ -29,10 +29,9 @@ const (
 
 // Env is the presentation context shared by every renderer.
 type Env struct {
-	// Now is the instant the message describes.
+	// Now is the instant the message describes; durations are always
+	// rendered relative to it, never as wall-clock timestamps.
 	Now time.Time
-	// Loc is the display time zone (nil renders UTC).
-	Loc *time.Location
 	// StaleAfter is the age at which a snapshot is labelled stale.
 	StaleAfter time.Duration
 	// Low is the remaining-percentage threshold for a low-quota marker; 0
@@ -48,26 +47,6 @@ func (e Env) Threshold(quotaType string) float64 {
 		return v
 	}
 	return e.Low
-}
-
-// Location returns the effective display zone.
-func (e Env) Location() *time.Location {
-	if e.Loc == nil {
-		return time.UTC
-	}
-	return e.Loc
-}
-
-// Clock renders the wall clock in the display zone: "14:05 KST".
-func (e Env) Clock(t time.Time) string {
-	local := t.In(e.Location())
-	return local.Format("15:04") + " " + local.Format("MST")
-}
-
-// Stamp renders a date and time in the display zone: "Jan 2 14:05 KST".
-func (e Env) Stamp(t time.Time) string {
-	local := t.In(e.Location())
-	return local.Format("Jan 2 15:04") + " " + local.Format("MST")
 }
 
 // Ago renders how long before Now t happened: "3m ago", "just now".
@@ -346,9 +325,7 @@ type HealthInfo struct {
 // model.AccountKey.
 func Status(env Env, snaps []*model.Snapshot, health map[string]HealthInfo) string {
 	var b strings.Builder
-	b.WriteString("📊 <b>Subscription status</b>\n<i>")
-	b.WriteString(Esc(env.Clock(env.Now)))
-	b.WriteString("</i>")
+	b.WriteString("📊 <b>Subscription status</b>")
 	if len(snaps) == 0 {
 		b.WriteString("\n\n<i>No enabled accounts.</i>")
 		return b.String()
@@ -783,8 +760,7 @@ func looksLikeAuthError(errText string) bool {
 // Health renders the /health response.
 func Health(env Env, r HealthReport) string {
 	var b strings.Builder
-	b.WriteString("🩺 <b>Service health</b> · <b>" + r.State() + "</b>\n<i>" +
-		Esc(env.Clock(env.Now)) + "</i>")
+	b.WriteString("🩺 <b>Service health</b> · <b>" + r.State() + "</b>")
 	if r.DBError != "" {
 		b.WriteString("\n❗️ <i>" + Esc(r.DBError) + "</i>")
 	}
