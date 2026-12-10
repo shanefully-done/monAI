@@ -42,6 +42,17 @@ func NewClient(timeout time.Duration) *http.Client {
 	}
 }
 
+// NewLongPollClient is like NewClient but forces HTTP/1.1. Long polling keeps
+// one connection per request open for the whole poll window; observed against
+// api.telegram.org, an aged HTTP/2 connection can stop delivering response
+// headers while TCP stays ESTABLISHED, hanging every later poll that reuses
+// it. The Bot API's traditional path is HTTP/1.1 long polling, so use that.
+func NewLongPollClient(timeout time.Duration) *http.Client {
+	c := NewClient(timeout)
+	c.Transport.(*http.Transport).ForceAttemptHTTP2 = false
+	return c
+}
+
 // StatusError is returned for non-2xx responses. Body holds at most a short,
 // already-redacted excerpt suitable for logs and API error messages.
 type StatusError struct {

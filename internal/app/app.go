@@ -120,7 +120,12 @@ func New(cfg *config.Config) (*App, error) {
 
 	var tg *telegram.Client
 	if cfg.Telegram.Enabled {
-		tg = telegram.New(cfg.Telegram.BotToken, cfg.Telegram.APIBase, 40*time.Second)
+		// The client's ResponseHeaderTimeout must exceed the server-side
+		// poll hold (GetUpdates timeout=), or every empty poll is aborted
+		// before Telegram answers (observed as "timeout awaiting response
+		// headers" on each cycle; polls only succeeded when an update
+		// arrived within the header budget).
+		tg = telegram.New(cfg.Telegram.BotToken, cfg.Telegram.APIBase, cfg.Telegram.PollTimeout+20*time.Second)
 	}
 	notif := engine.NewNotifier(eng, tg, cfg.Telegram.AllowedChatIDs)
 

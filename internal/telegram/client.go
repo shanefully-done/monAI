@@ -33,7 +33,7 @@ func New(token, apiBase string, timeout time.Duration) *Client {
 	return &Client{
 		token: token,
 		base:  strings.TrimRight(apiBase, "/"),
-		http:  httpx.NewClient(timeout),
+		http:  httpx.NewLongPollClient(timeout),
 	}
 }
 
@@ -168,7 +168,9 @@ func (c *Client) GetUpdates(ctx context.Context, offset int64, timeoutSeconds in
 	if err != nil {
 		return nil, c.scrub(fmt.Errorf("telegram: getUpdates: %w", err))
 	}
-	// Server holds the request; allow the poll timeout plus slack.
+	// Server holds the request for timeoutSeconds before answering; the
+	// client's ResponseHeaderTimeout (sized in New from the poll timeout)
+	// must exceed that hold.
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, c.scrub(fmt.Errorf("telegram: getUpdates: %w", err))
