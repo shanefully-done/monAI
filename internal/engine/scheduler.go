@@ -22,6 +22,19 @@ type Scheduler struct {
 // NewScheduler builds a scheduler bound to an engine.
 func NewScheduler(e *Engine) *Scheduler { return &Scheduler{e: e} }
 
+// verifyStatus is the outcome of verifying one due schedule.
+type verifyStatus int
+
+const (
+	// verifyNotYet: no evidence either way; retry the check later.
+	verifyNotYet verifyStatus = iota
+	// verifyConfirmed: the reset was observed and recorded.
+	verifyConfirmed
+	// verifySuperseded: the tracked boundary moved on without a whole-window
+	// jump, so no future poll can add evidence; close the check.
+	verifySuperseded
+)
+
 // PendingCount returns the number of pending reset verifications.
 func (s *Scheduler) PendingCount(ctx context.Context) (int, error) {
 	return s.e.db.PendingScheduleCount(ctx)
@@ -95,18 +108,23 @@ func (s *Scheduler) RunDue(ctx context.Context) (int, error) {
 			continue
 		}
 		for _, sched := range g.scheds {
-			confirmed, err := s.verify(ctx, sched, res.Snapshot, findState(before, sched.QuotaID))
+			status, err := s.verify(ctx, sched, res.Snapshot, findState(before, sched.QuotaID))
 			if err != nil {
 				s.e.log.Error("reset verification failed", "provider", sched.ProviderID, "account", sched.AccountID, "quota", sched.QuotaID, "err", err)
 				s.retry(ctx, sched, err)
 				continue
 			}
-			if !confirmed {
+			switch status {
+			case verifyConfirmed:
+				if err := s.e.db.CloseSchedule(ctx, sched.ID, "confirmed"); err != nil {
+					s.e.log.Error("close schedule failed", "err", err)
+				}
+			case verifySuperseded:
+				if err := s.e.db.CloseSchedule(ctx, sched.ID, "superseded"); err != nil {
+					s.e.log.Error("close schedule failed", "err", err)
+				}
+			default:
 				s.retry(ctx, sched, errors.New("reset not yet observable"))
-				continue
-			}
-			if err := s.e.db.CloseSchedule(ctx, sched.ID, "confirmed"); err != nil {
-				s.e.log.Error("close schedule failed", "err", err)
 			}
 		}
 	}
@@ -117,16 +135,18 @@ func (s *Scheduler) RunDue(ctx context.Context) (int, error) {
 // freshly fetched snapshot.
 //
 // Confirmation requires positive evidence:
-//   - the reset instant advanced past the one this check superseded, that
-//     earlier window has ended (or the advance spans a whole window), and the
-//     quota is back to a usable state, OR
+//   - the reset instant advanced past the one this check superseded by at
+//     least a whole window and the quota is back to a usable state, OR
 //   - remaining quota recovered sharply compared to the last observation.
 //
-// A missing timestamp, an unchanged window, a partial response, or a boundary
-// that merely slid forward with the clock is explicitly NOT confirmation.
-func (s *Scheduler) verify(ctx context.Context, sched store.Schedule, snap *model.Snapshot, prevState *store.QuotaState) (bool, error) {
+// A missing timestamp, an unchanged window, or a boundary that merely slid
+// forward with the clock is explicitly NOT confirmation. When the provider
+// reports an instant past the expected one without a whole-window jump, the
+// check is superseded: no future poll can add evidence for a boundary that has
+// already moved on.
+func (s *Scheduler) verify(ctx context.Context, sched store.Schedule, snap *model.Snapshot, prevState *store.QuotaState) (verifyStatus, error) {
 	if snap == nil {
-		return false, errors.New("no snapshot")
+		return verifyNotYet, errors.New("no snapshot")
 	}
 	var q *model.Quota
 	for i := range snap.Quotas {
@@ -136,10 +156,10 @@ func (s *Scheduler) verify(ctx context.Context, sched store.Schedule, snap *mode
 		}
 	}
 	if q == nil {
-		return false, fmt.Errorf("quota %q missing from response", sched.QuotaID)
+		return verifyNotYet, fmt.Errorf("quota %q missing from response", sched.QuotaID)
 	}
 	if q.Status != model.StatusAvailable {
-		return false, fmt.Errorf("quota status %s", q.Status)
+		return verifyNotYet, fmt.Errorf("quota status %s", q.Status)
 	}
 	reason := ""
 	resetAt := time.Unix(sched.ExpectedResetAt, 0).UTC()
@@ -156,7 +176,7 @@ func (s *Scheduler) verify(ctx context.Context, sched store.Schedule, snap *mode
 	if window <= 0 {
 		window = q.WindowSeconds
 	}
-	if q.ResetsAt != nil && resetInstantAdvanced(supersededAt, q.ResetsAt.Unix(), window, s.e.Now().Unix()) {
+	if q.ResetsAt != nil && resetInstantAdvanced(supersededAt, q.ResetsAt.Unix(), window) {
 		reason = "reset instant advanced"
 		resetAt = *q.ResetsAt
 	} else if prevState != nil && prevState.RemainingPercent != nil && q.RemainingPercent != nil &&
@@ -164,7 +184,13 @@ func (s *Scheduler) verify(ctx context.Context, sched store.Schedule, snap *mode
 		reason = "remaining quota recovered sharply"
 	}
 	if reason == "" {
-		return false, nil
+		// No confirmation evidence, but the boundary this check was armed for
+		// has already moved on. Sliding windows advance by about one poll
+		// interval, never by a whole window, so waiting cannot help.
+		if q.ResetsAt != nil && q.ResetsAt.Unix() > sched.ExpectedResetAt {
+			return verifySuperseded, nil
+		}
+		return verifyNotYet, nil
 	}
 	// Recovery-based confirmation can arrive without any reset instant.
 	var newResetAt *int64
@@ -186,7 +212,7 @@ func (s *Scheduler) verify(ctx context.Context, sched store.Schedule, snap *mode
 	eventKey := fmt.Sprintf("%s:%s:%s:%d", sched.ProviderID, sched.AccountID, sched.QuotaID, resetAt.Unix())
 	inserted, err := s.e.db.InsertResetEvent(ctx, eventKey, sched.ProviderID, sched.AccountID, sched.QuotaID, q.Name, resetAt, s.e.Now(), string(evidence))
 	if err != nil {
-		return false, err
+		return verifyNotYet, err
 	}
 	_ = s.e.db.MarkQuotaReset(ctx, sched.ProviderID, sched.AccountID, sched.QuotaID, resetAt, "normal")
 	if inserted && s.e.cfg.Alerts.Reset {
@@ -197,7 +223,7 @@ func (s *Scheduler) verify(ctx context.Context, sched store.Schedule, snap *mode
 		s.e.enqueueNotification(ctx, "reset", acct, sched.QuotaID, eventKey, payload)
 		s.e.log.Info("reset verified", "provider", sched.ProviderID, "account", sched.AccountID, "quota", sched.QuotaID, "reason", reason)
 	}
-	return true, nil
+	return verifyConfirmed, nil
 }
 
 // findState returns a copy of the matching quota state, or nil.

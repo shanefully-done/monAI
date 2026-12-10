@@ -97,3 +97,79 @@ func TestGenuineRotationAfterSlidingIsAnnounced(t *testing.T) {
 		t.Fatalf("genuine rotation must announce once, got %d", n)
 	}
 }
+
+// TestShortHorizonSlidingResetDoesNotAnnounce reproduces the OpenCode Go
+// incident exactly: the provider reports a reset instant only three minutes
+// ahead, shorter than the five-minute poll, so by every fetch the previous
+// instant has already passed. That must not count as confirmation.
+func TestShortHorizonSlidingResetDoesNotAnnounce(t *testing.T) {
+	h := newHarness(t, 1)
+	acct := h.cfg.EnabledAccounts()[0]
+	resetAt := h.now.Add(3 * time.Minute)
+	snap := func() func(int) (*model.Snapshot, error) {
+		return func(int) (*model.Snapshot, error) {
+			return snapshot("acct1", "five_hour", 68, resetAt, h.now), nil
+		}
+	}
+	h.setReply(snap())
+	if res := h.eng.RefreshAccount(context.Background(), acct); res.Err != nil {
+		t.Fatal(res.Err)
+	}
+	for range 12 {
+		h.advance(5 * time.Minute)
+		resetAt = h.now.Add(3 * time.Minute)
+		h.setReply(snap())
+		if res := h.eng.RefreshAccount(context.Background(), acct); res.Err != nil {
+			t.Fatal(res.Err)
+		}
+	}
+	if n := h.enqueueCount(t, "reset"); n != 0 {
+		t.Fatalf("short-horizon sliding instant must not announce resets, got %d", n)
+	}
+	if n, _ := h.db.CountResetEvents(context.Background()); n != 0 {
+		t.Fatalf("short-horizon sliding instant produced %d reset events", n)
+	}
+}
+
+// TestShortHorizonSlidingScheduleIsClosedSuperseded covers the scheduler side:
+// a pending check armed for an instant the provider has slid past can never be
+// confirmed, so it is closed as superseded instead of being retried forever.
+func TestShortHorizonSlidingScheduleIsClosedSuperseded(t *testing.T) {
+	h := newHarness(t, 1)
+	acct := h.cfg.EnabledAccounts()[0]
+	sched := engine.NewScheduler(h.eng)
+	resetAt := h.now.Add(3 * time.Minute)
+	armed := resetAt
+	h.setReply(func(int) (*model.Snapshot, error) {
+		return snapshot("acct1", "five_hour", 68, resetAt, h.now), nil
+	})
+	if res := h.eng.RefreshAccount(context.Background(), acct); res.Err != nil {
+		t.Fatal(res.Err)
+	}
+	// Time passes the armed check, and the provider reports the next instant
+	// one poll interval later — well short of a whole window.
+	h.advance(6 * time.Minute)
+	resetAt = armed.Add(5 * time.Minute)
+	h.setReply(func(int) (*model.Snapshot, error) {
+		return snapshot("acct1", "five_hour", 68, resetAt, h.now), nil
+	})
+	if _, err := sched.RunDue(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := h.db.CountResetEvents(context.Background()); n != 0 {
+		t.Fatalf("superseded check produced %d reset events", n)
+	}
+	if n := h.enqueueCount(t, "reset"); n != 0 {
+		t.Fatalf("superseded check enqueued %d reset notifications", n)
+	}
+	var state string
+	err := h.db.SQL().QueryRowContext(context.Background(),
+		`SELECT state FROM schedule WHERE provider_id = ? AND account_id = ? AND quota_id = ? AND expected_reset_at = ?`,
+		"fake", "acct1", "five_hour", armed.Unix()).Scan(&state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state != "superseded" {
+		t.Fatalf("schedule state = %q, want superseded", state)
+	}
+}

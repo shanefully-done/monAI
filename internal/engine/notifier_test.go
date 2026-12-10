@@ -3,6 +3,7 @@ package engine_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -429,5 +430,128 @@ func TestRenderFailureAbandonsAfterThreeAttempts(t *testing.T) {
 	}
 	if state != "abandoned" {
 		t.Fatalf("want abandoned after 3 render attempts, got state=%q", state)
+	}
+}
+
+// TestResetBatchDedupesQuota keeps a backlog of reset rows for one quota to a
+// single line in the outbound message while keeping the newest name.
+func TestResetBatchDedupesQuota(t *testing.T) {
+	h := newHarness(t, 1)
+	acct := h.cfg.EnabledAccounts()[0]
+	reset := h.now.Add(2 * time.Hour)
+	h.setReply(func(int) (*model.Snapshot, error) {
+		return snapshot("acct1", "five_hour", 100, reset, h.now), nil
+	})
+	if res := h.eng.RefreshAccount(context.Background(), acct); res.Err != nil {
+		t.Fatal(res.Err)
+	}
+	names := []string{"5-hour quota", "5-hour quota", "5-hour quota refreshed"}
+	for i, name := range names {
+		payload := fmt.Sprintf(`{"quota_name":%q,"reset_at":%d}`, name, reset.Unix()+int64(i))
+		ok, err := h.db.EnqueueNotification(context.Background(), store.Notification{
+			DedupeKey: fmt.Sprintf("backlog-reset-%d", i),
+			Kind:      "reset", ProviderID: "fake", AccountID: "acct1",
+			QuotaID: "five_hour", Payload: payload,
+		})
+		if err != nil || !ok {
+			t.Fatalf("enqueue %d: ok=%v err=%v", i, ok, err)
+		}
+	}
+
+	srv, texts := captureServer(t)
+	notifier := engine.NewNotifier(h.eng, telegram.New("t", srv.URL, 5*time.Second), []int64{1})
+	delivered, err := notifier.RunDue(context.Background())
+	if err != nil || delivered != 1 {
+		t.Fatalf("want one message, delivered=%d err=%v", delivered, err)
+	}
+	got := texts()
+	if len(got) != 1 {
+		t.Fatalf("want 1 message, got %d: %v", len(got), got)
+	}
+	if n := strings.Count(got[0], "✅"); n != 1 {
+		t.Fatalf("quota must appear exactly once, got %d:\n%s", n, got[0])
+	}
+	if !contains(got[0], "5-hour quota refreshed") {
+		t.Fatalf("newest reset name missing:\n%s", got[0])
+	}
+	if n := h.enqueueCount(t, "reset"); n != 0 {
+		t.Fatalf("reset rows not marked delivered: %d", n)
+	}
+}
+
+// TestStaleExhaustedAlertIsAbandoned drops an exhausted alert whose reset
+// cycle has already changed instead of delivering it late.
+func TestStaleExhaustedAlertIsAbandoned(t *testing.T) {
+	h := newHarness(t, 1)
+	acct := h.cfg.EnabledAccounts()[0]
+	resetB := h.now.Add(2 * time.Hour)
+	resetA := resetB.Add(-time.Hour)
+	h.setReply(func(int) (*model.Snapshot, error) {
+		return snapshot("acct1", "five_hour", 93, resetB, h.now), nil
+	})
+	if res := h.eng.RefreshAccount(context.Background(), acct); res.Err != nil {
+		t.Fatal(res.Err)
+	}
+	payload := fmt.Sprintf(`{"quota_name":"5-hour quota","remaining_percent":0,"reset_at":%d}`, resetA.Unix())
+	if ok, err := h.db.EnqueueNotification(context.Background(), store.Notification{
+		DedupeKey: "stale-exhausted", Kind: "exhausted", ProviderID: "fake", AccountID: "acct1",
+		QuotaID: "five_hour", Payload: payload,
+	}); err != nil || !ok {
+		t.Fatalf("enqueue: ok=%v err=%v", ok, err)
+	}
+
+	srv, texts := captureServer(t)
+	notifier := engine.NewNotifier(h.eng, telegram.New("t", srv.URL, 5*time.Second), []int64{1})
+	if delivered, err := notifier.RunDue(context.Background()); err != nil || delivered != 0 {
+		t.Fatalf("stale alert delivered: delivered=%d err=%v", delivered, err)
+	}
+	if got := texts(); len(got) != 0 {
+		t.Fatalf("stale exhausted alert was sent: %v", got)
+	}
+	assertAbandoned(t, h, "stale-exhausted")
+}
+
+// TestStaleLowQuotaRecoveredIsAbandoned drops a low-quota alert whose live
+// remaining value recovered above the threshold before delivery.
+func TestStaleLowQuotaRecoveredIsAbandoned(t *testing.T) {
+	h := newHarness(t, 1)
+	acct := h.cfg.EnabledAccounts()[0]
+	reset := h.now.Add(2 * time.Hour)
+	h.setReply(func(int) (*model.Snapshot, error) {
+		return snapshot("acct1", "five_hour", 93, reset, h.now), nil
+	})
+	if res := h.eng.RefreshAccount(context.Background(), acct); res.Err != nil {
+		t.Fatal(res.Err)
+	}
+	if ok, err := h.db.EnqueueNotification(context.Background(), store.Notification{
+		DedupeKey: "stale-low", Kind: "low_quota", ProviderID: "fake", AccountID: "acct1",
+		QuotaID: "five_hour", Payload: `{"quota_name":"5-hour quota","remaining_percent":5,"threshold":15}`,
+	}); err != nil || !ok {
+		t.Fatalf("enqueue: ok=%v err=%v", ok, err)
+	}
+
+	srv, texts := captureServer(t)
+	notifier := engine.NewNotifier(h.eng, telegram.New("t", srv.URL, 5*time.Second), []int64{1})
+	if delivered, err := notifier.RunDue(context.Background()); err != nil || delivered != 0 {
+		t.Fatalf("stale alert delivered: delivered=%d err=%v", delivered, err)
+	}
+	if got := texts(); len(got) != 0 {
+		t.Fatalf("stale low-quota alert was sent: %v", got)
+	}
+	assertAbandoned(t, h, "stale-low")
+}
+
+func assertAbandoned(t *testing.T, h *harness, dedupeKey string) {
+	t.Helper()
+	var state string
+	if err := h.db.SQL().QueryRowContext(context.Background(),
+		`SELECT state FROM notifications WHERE dedupe_key = ?`, dedupeKey).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != "abandoned" {
+		t.Fatalf("want state abandoned for %q, got %q", dedupeKey, state)
+	}
+	if n, err := h.db.PendingNotificationCount(context.Background()); err != nil || n != 0 {
+		t.Fatalf("abandoned row still pending: count=%d err=%v", n, err)
 	}
 }

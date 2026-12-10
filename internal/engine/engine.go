@@ -278,19 +278,22 @@ func resetWindow(q *model.Quota, prev store.QuotaState) int64 {
 // resetInstantAdvanced reports whether a later reset instant is evidence of a
 // new window rather than a rolling window recomputing its boundary.
 //
-// A boundary that has already been reached is unambiguous. Before that, only a
-// jump of at least one full window counts: a genuine rotation moves the instant
-// by a whole window, while a sliding window moves it by about one poll
-// interval. Without a window length the two cannot be separated, so the claim
-// is refused instead of announced.
-func resetInstantAdvanced(prev, next, windowSeconds, now int64) bool {
+// Only a jump of at least one full window counts: a genuine rotation moves the
+// instant by a whole window, while a sliding window moves it by about one poll
+// interval. A boundary that has merely been reached is NOT evidence — rolling
+// windows (OpenCode Go recomputes its 5-hour instant on every request) report
+// instants shorter-lived than the poll interval, so "the previous instant has
+// passed" is true on every fetch. Without a window length a full hour is
+// required, and anything less is refused instead of announced.
+func resetInstantAdvanced(prev, next, windowSeconds int64) bool {
 	if prev <= 0 || next <= prev {
 		return false
 	}
-	if prev <= now {
-		return true
+	threshold := int64(3600)
+	if windowSeconds > 0 {
+		threshold = windowSeconds
 	}
-	return windowSeconds > 0 && next-prev >= windowSeconds
+	return next-prev >= threshold
 }
 
 // ResetState identifies the evidence used to confirm a reset.
@@ -315,12 +318,12 @@ func (e *Engine) confirmIfResetObserved(ctx context.Context, acct config.Account
 	}
 	prevRemaining := p.RemainingPercent
 	reason := ""
-	// An advanced instant only proves a new window once the window it
-	// supersedes has ended, or when the advance spans a whole window. Rolling
-	// windows recompute their instant from the clock on every request —
-	// OpenCode Go slides its 5-hour boundary forward by about one poll
-	// interval — so comparing instants alone announces a reset on every poll.
-	if q.Status == model.StatusAvailable && resetInstantAdvanced(prevReset, newReset, resetWindow(q, p), now.Unix()) {
+	// An advanced instant only proves a new window when the advance spans a
+	// whole window. Rolling windows recompute their instant from the clock on
+	// every request — OpenCode Go slides its 5-hour boundary forward by about
+	// one poll interval — so comparing instants alone announces a reset on
+	// every poll.
+	if q.Status == model.StatusAvailable && resetInstantAdvanced(prevReset, newReset, resetWindow(q, p)) {
 		reason = "reset instant advanced"
 	} else if prevRemaining != nil && q.RemainingPercent != nil && *q.RemainingPercent-*prevRemaining >= 40 {
 		reason = "remaining quota recovered sharply"

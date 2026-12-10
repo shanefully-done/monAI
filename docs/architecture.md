@@ -88,22 +88,25 @@ For each quota with a reset instant:
 
 A reset is confirmed only on positive evidence:
 
-- the reset instant advanced past the expected one **and** that superseded
-  window has reached its end (or advanced by at least one whole window) **and**
-  the quota is `available`, or
+- the reset instant advanced by at least one whole window and the quota is
+  `available`, or
 - remaining percentage recovered by 40 points or more versus the pre-fetch state.
 
 Rolling windows recompute their reset instant from the clock on every request
 rather than reporting a fixed boundary. OpenCode Go's 5-hour window slides its
-instant forward by roughly one poll interval, so an advance alone is not proof
-of a new window: without the two conditions above, every poll would announce a
-reset. A window length of zero means the two cases cannot be told apart, and the
-advance is not counted.
+instant forward by roughly one poll interval — and can report a horizon shorter
+than the poll interval, so the previous instant has already passed by the next
+fetch. Treating "the old instant passed" as proof would therefore announce a
+reset on every poll; only a whole-window jump counts. A window length of zero
+means the two cases cannot be told apart, so a one-hour minimum advance is
+required instead.
 
 Explicitly not confirmation: a failed fetch, a missing timestamp, an unchanged
 window, or a partial response. Those are retried with exponential backoff plus
 jitter, up to `RETRY_MAX_ATTEMPTS`, after which the check is abandoned and
-logged. Abandoning never announces a reset.
+logged. A check whose tracked boundary was superseded without a whole-window
+jump is closed as `superseded` instead of retried: no later poll can add
+evidence for that boundary. Abandoning never announces a reset.
 
 Ordering matters here: the verifier compares against state captured *before* the
 refresh, because the refresh overwrites it. Reading it afterwards would make the

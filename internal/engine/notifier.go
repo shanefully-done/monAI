@@ -64,21 +64,19 @@ func (n *Notifier) RunDue(ctx context.Context) (int, error) {
 	batches := groupNotifications(due)
 	delivered := 0
 	for _, b := range batches {
-		msg, err := n.render(ctx, b)
+		snap, err := n.loadSnapshot(ctx, b)
 		if err != nil {
-			// A rendering failure is permanent; schedule far in the future and
-			// abandon the row once a few attempts have proven it will never
-			// render.
-			for _, notif := range b.notifs {
-				attempts := notif.Attempts + 1
-				if attempts >= 3 {
-					_ = n.e.db.MarkNotificationAbandoned(ctx, notif.ID, err.Error())
-					n.e.log.Error("notification abandoned", "id", notif.ID, "kind", notif.Kind, "attempts", attempts, "err", err)
-					continue
-				}
-				_ = n.e.db.MarkNotificationFailed(ctx, notif.ID, now.Add(24*time.Hour).Unix(), err.Error())
-				n.e.log.Error("notification render failed", "id", notif.ID, "kind", notif.Kind, "err", err)
+			n.failRender(ctx, b, err, now)
+			continue
+		}
+		if kind := b.notifs[0].Kind; kind == "low_quota" || kind == "exhausted" {
+			if n.abandonIfStale(ctx, b, snap) {
+				continue
 			}
+		}
+		msg, err := n.renderWithSnapshot(b, snap)
+		if err != nil {
+			n.failRender(ctx, b, err, now)
 			continue
 		}
 		if ok := n.deliver(ctx, b, msg); ok {
@@ -86,6 +84,83 @@ func (n *Notifier) RunDue(ctx context.Context) (int, error) {
 		}
 	}
 	return delivered, nil
+}
+
+// failRender handles a permanent rendering failure: schedule far in the future
+// and abandon the row once a few attempts have proven it will never render.
+func (n *Notifier) failRender(ctx context.Context, b batch, err error, now time.Time) {
+	for _, notif := range b.notifs {
+		attempts := notif.Attempts + 1
+		if attempts >= 3 {
+			_ = n.e.db.MarkNotificationAbandoned(ctx, notif.ID, err.Error())
+			n.e.log.Error("notification abandoned", "id", notif.ID, "kind", notif.Kind, "attempts", attempts, "err", err)
+			continue
+		}
+		_ = n.e.db.MarkNotificationFailed(ctx, notif.ID, now.Add(24*time.Hour).Unix(), err.Error())
+		n.e.log.Error("notification render failed", "id", notif.ID, "kind", notif.Kind, "err", err)
+	}
+}
+
+// loadSnapshot fetches the account snapshot shared by a batch's rows.
+func (n *Notifier) loadSnapshot(ctx context.Context, b batch) (*model.Snapshot, error) {
+	first := b.notifs[0]
+	snap, err := n.e.db.LatestSnapshot(ctx, first.ProviderID, first.AccountID)
+	if err != nil {
+		return nil, fmt.Errorf("load snapshot: %w", err)
+	}
+	return snap, nil
+}
+
+// abandonIfStale drops queued alert rows whose condition has already ended. It
+// returns true when the batch was abandoned.
+func (n *Notifier) abandonIfStale(ctx context.Context, b batch, snap *model.Snapshot) bool {
+	if !n.staleAlert(snap, b.notifs[0]) {
+		return false
+	}
+	for _, notif := range b.notifs {
+		_ = n.e.db.MarkNotificationAbandoned(ctx, notif.ID, "stale alert: condition ended")
+		n.e.log.Info("notification abandoned as stale", "id", notif.ID, "kind", notif.Kind)
+	}
+	return true
+}
+
+// staleAlert reports whether a queued low-quota/exhausted row no longer
+// describes live state: the reset cycle moved on, or the live remaining value
+// recovered above the condition while the payload carried no reset instant.
+func (n *Notifier) staleAlert(snap *model.Snapshot, notif store.Notification) bool {
+	if snap == nil {
+		return false
+	}
+	var payload struct {
+		ResetAt          *int64   `json:"reset_at"`
+		RemainingPercent *float64 `json:"remaining_percent"`
+		Threshold        *float64 `json:"threshold"`
+	}
+	if err := json.Unmarshal([]byte(notif.Payload), &payload); err != nil {
+		return false
+	}
+	q := findQuota(snap, notif.QuotaID)
+	if q == nil || q.Status != model.StatusAvailable {
+		return false
+	}
+	if payload.ResetAt != nil {
+		return q.ResetsAt != nil && q.ResetsAt.Unix() != *payload.ResetAt
+	}
+	if q.RemainingPercent == nil {
+		return false
+	}
+	live := *q.RemainingPercent
+	switch notif.Kind {
+	case "exhausted":
+		return live > 0.0001
+	case "low_quota":
+		threshold := n.e.cfg.Alerts.LowQuotaThreshold
+		if payload.Threshold != nil && *payload.Threshold > 0 {
+			threshold = *payload.Threshold
+		}
+		return live >= threshold
+	}
+	return false
 }
 
 // groupNotifications collects reset rows per account (preserving queue order)
@@ -167,12 +242,18 @@ func (n *Notifier) Env() render.Env {
 
 // render builds the message for one batch, always scoped to a single account.
 func (n *Notifier) render(ctx context.Context, b batch) (string, error) {
+	snap, err := n.loadSnapshot(ctx, b)
+	if err != nil {
+		return "", err
+	}
+	return n.renderWithSnapshot(b, snap)
+}
+
+// renderWithSnapshot builds the message for one batch from an already loaded
+// account snapshot.
+func (n *Notifier) renderWithSnapshot(b batch, snap *model.Snapshot) (string, error) {
 	now := n.e.Now()
 	first := b.notifs[0]
-	snap, err := n.e.db.LatestSnapshot(ctx, first.ProviderID, first.AccountID)
-	if err != nil {
-		return "", fmt.Errorf("load snapshot: %w", err)
-	}
 	if snap == nil {
 		// Failure notifications can precede any successful fetch; render from
 		// configuration so an outage is still reported.
@@ -190,17 +271,37 @@ func (n *Notifier) render(ctx context.Context, b batch) (string, error) {
 
 	switch first.Kind {
 	case "reset":
+		// A reset batch can carry backlog rows for the same quota (deduped or
+		// repeated instants). Present each quota once: first occurrence keeps
+		// its position, a later row with a newer reset instant refreshes the
+		// name.
+		type resetRow struct {
+			QuotaName string `json:"quota_name"`
+			ResetAt   int64  `json:"reset_at"`
+		}
 		items := make([]render.ResetItem, 0, len(b.notifs))
+		latest := make([]int64, 0, len(b.notifs))
+		index := make(map[string]int, len(b.notifs))
 		for _, notif := range b.notifs {
-			var payload struct {
-				QuotaName string `json:"quota_name"`
-			}
+			var payload resetRow
 			_ = json.Unmarshal([]byte(notif.Payload), &payload)
 			name := payload.QuotaName
 			if name == "" {
 				name = notif.QuotaID
 			}
+			if i, ok := index[notif.QuotaID]; ok {
+				if payload.ResetAt > latest[i] {
+					latest[i] = payload.ResetAt
+					items[i] = render.ResetItem{QuotaID: notif.QuotaID, Name: name}
+				}
+				continue
+			}
+			index[notif.QuotaID] = len(items)
 			items = append(items, render.ResetItem{QuotaID: notif.QuotaID, Name: name})
+			latest = append(latest, payload.ResetAt)
+		}
+		if collapsed := len(b.notifs) - len(items); collapsed > 0 {
+			n.e.log.Debug("collapsed duplicate reset items", "count", collapsed)
 		}
 		return render.Reset(env, snap, items), nil
 	case "low_quota", "exhausted":
